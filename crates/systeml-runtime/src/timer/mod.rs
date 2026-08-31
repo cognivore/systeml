@@ -148,6 +148,44 @@ pub fn now_utc() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
 
+/// The machine's UTC offset at `unix`, from libc's timezone database.
+///
+/// `time`'s own `UtcOffset::current_local_offset()` refuses to answer in a
+/// multi-threaded process — it cannot rule out another thread calling
+/// `setenv("TZ")` underneath it — and the manager is a tokio program, so it
+/// would fail here every time. Nothing in systeml sets `TZ`, so asking libc
+/// directly is safe. Falls back to UTC if libc has no answer.
+#[allow(unsafe_code)]
+pub fn local_offset_at(unix: i64) -> time::UtcOffset {
+    // SAFETY: `localtime_r` writes into our own `tm` and, unlike
+    // `localtime`, keeps no shared state. `TZ` is never mutated by this
+    // process.
+    let seconds = unsafe {
+        let when = unix as libc::time_t;
+        let mut parts: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&when, &mut parts).is_null() {
+            return time::UtcOffset::UTC;
+        }
+        parts.tm_gmtoff
+    };
+    i32::try_from(seconds)
+        .ok()
+        .and_then(|s| time::UtcOffset::from_whole_seconds(s).ok())
+        .unwrap_or(time::UtcOffset::UTC)
+}
+
+/// now(), carrying the machine's *local* UTC offset.
+///
+/// `OnCalendar=` is local time in systemd unless the expression says
+/// otherwise, and every calendar instant in [`systeml_unit::schedule`] is
+/// built from the offset of the `now` it is handed. Passing a UTC `now`
+/// therefore fired `OnCalendar=14:00:00` at 14:00 UTC — an hour late all
+/// summer, and correct only in winter for a UTC+0 machine.
+pub fn now_local() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    now.to_offset(local_offset_at(now.unix_timestamp()))
+}
+
 /// Compute `tokio::time::Instant` for an absolute `OffsetDateTime`.
 /// Returns `Some(Instant)` only if the moment is in the future.
 pub fn to_instant(t: OffsetDateTime) -> Option<tokio::time::Instant> {
@@ -172,5 +210,44 @@ mod tests {
         let now = datetime!(2026-04-27 10:00:30 UTC);
         let n = next_overall(now, now, None, None, None, &t, None).unwrap();
         assert_eq!(n.minute(), 1);
+    }
+
+    #[test]
+    fn now_local_agrees_with_now_utc_on_the_instant() {
+        // Same moment, different offset: only the wall-clock reading of the
+        // calendar changes, never the instant itself.
+        let local = now_local();
+        let utc = OffsetDateTime::now_utc();
+        assert!((local.unix_timestamp() - utc.unix_timestamp()).abs() <= 1);
+    }
+
+    #[test]
+    fn local_offset_is_whole_minutes_and_plausible() {
+        let offset = local_offset_at(OffsetDateTime::now_utc().unix_timestamp());
+        let seconds = offset.whole_seconds();
+        assert!(
+            (-18 * 3600..=14 * 3600).contains(&seconds),
+            "implausible UTC offset: {seconds}s"
+        );
+        assert_eq!(seconds % 60, 0, "offsets are whole minutes");
+    }
+
+    #[test]
+    fn on_calendar_is_read_in_the_offset_of_now() {
+        // The regression this guards: `schedule` builds candidate instants
+        // from `now.offset()`, so handing it a UTC `now` makes
+        // `OnCalendar=14:00:00` fire at 14:00 UTC instead of 14:00 local.
+        let mut t = TimerUnit::default();
+        t.on_calendar
+            .push(CalendarSpec::parse("*-*-* 14:00:00").unwrap());
+
+        let plus_two = time::UtcOffset::from_hms(2, 0, 0).unwrap();
+        let now = datetime!(2026-08-31 09:00:00 UTC).to_offset(plus_two);
+        let fire = next_overall(now, now, None, None, None, &t, None).unwrap();
+
+        assert_eq!(fire.hour(), 14, "fires at 14:00 in the offset it was given");
+        assert_eq!(fire.offset(), plus_two);
+        // 14:00+02:00 is 12:00 UTC — an hour earlier than a UTC reading.
+        assert_eq!(fire.to_offset(time::UtcOffset::UTC).hour(), 12);
     }
 }

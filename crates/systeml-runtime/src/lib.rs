@@ -60,8 +60,10 @@
 //!
 //! Workspace policy is `unsafe_code = "deny"`. This crate is the only
 //! one with `#[allow(unsafe_code)]` carve-outs, all in known callsites:
-//! `pre_exec` for fork-safe fd dup and `setenv` of `LISTEN_PID`, and the
-//! kqueue FFI in [`path`]. The `nix` crate covers everything else with
+//! `pre_exec` for fork-safe fd dup and `setenv` of `LISTEN_PID`, the
+//! kqueue FFI in [`path`], and `localtime_r` in [`timer::local_offset_at`]
+//! (the machine's UTC offset, which `time` will not compute in a
+//! multi-threaded process). The `nix` crate covers everything else with
 //! safe wrappers.
 
 #![warn(rust_2018_idioms)]

@@ -71,7 +71,7 @@ pub fn spawn(manager: Arc<RwLock<Manager>>) -> TimerControlSender {
         let events = manager.read().await.subscribe();
         let scheduler = TimerScheduler {
             manager,
-            manager_start: OffsetDateTime::now_utc(),
+            manager_start: super::now_local(),
             rx,
             events,
             last_fires: HashMap::new(),
@@ -149,7 +149,9 @@ impl TimerScheduler {
     /// earliest next-fire across all of them.
     async fn compute_next(&self) -> Option<(OffsetDateTime, UnitName)> {
         let mgr = self.manager.read().await;
-        let now = OffsetDateTime::now_utc();
+        // Local, not UTC: `schedule` derives every calendar instant from
+        // this value's offset, so a UTC `now` makes `OnCalendar=` mean UTC.
+        let now = super::now_local();
         let mut best: Option<(OffsetDateTime, UnitName)> = None;
 
         for (name, lu) in &mgr.units {
