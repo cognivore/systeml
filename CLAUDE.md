@@ -18,7 +18,7 @@ the architecture and phase scope. Persistent project memory in
 - No `rustfmt.toml` / `clippy.toml` overrides — defaults only.
 - Linux-kernel-only directives are **parsed, warned, ignored** — never erroring. They round-trip in `cat`/`show` output for fidelity.
 - D-Bus interface name is `org.freedesktop.systemd1` (not `org.memorici.systeml`). The point is upstream-tool compat. Object path root is `/org/freedesktop/systemd1`.
-- Bus socket lives at `$XDG_RUNTIME_DIR/systeml/private` on macOS. `XDG_RUNTIME_DIR` defaults to `/private/tmp/systeml-$UID` if unset (macOS has no XDG runtime dir by convention).
+- Bus socket lives at `$XDG_RUNTIME_DIR/systeml/private` on macOS. `XDG_RUNTIME_DIR` defaults to `$TMPDIR/systeml-$UID` if unset or empty (macOS has no XDG runtime dir by convention).
 - Unit search paths (user scope): `$XDG_CONFIG_HOME/systemd/user/`, `~/.config/systemd/user/`, `/etc/systemd/user/`, `/usr/local/lib/systemd/user/`, `/run/systemd/user/`. Match systemd-stable's order.
 - State directory: `$XDG_STATE_HOME/systeml/` (timers/, journal-stub/, …).
 

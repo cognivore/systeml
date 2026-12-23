@@ -1,5 +1,7 @@
 # SystemL roadmap
 
+AI-assisted update (gaps and backlog): model claude-opus-5-6; reasoning effort 25.
+
 Living document of what works, what's stubbed, and what's deferred.
 The bulk of phase 1, 2 and 5 work landed in the v0.1 round — see git
 history. This file tracks what happens next.
@@ -38,10 +40,11 @@ table.
   (`Replace`/`Fail`/`Isolate`/`Flush`/`IgnoreDependencies`/
   `IgnoreRequirements`).
 - Service supervisor: `Type=simple/exec/oneshot/forking/notify/
-  notify-reload/idle` (and `dbus` aliased to `simple`), `sd_notify`
+  notify-reload/idle` (`dbus` is refused), `sd_notify`
   protocol parser (`READY`/`STOPPING`/`RELOADING`/`WATCHDOG`/`BARRIER`/
-  `MAINPID`/`STATUS`), `Restart=` policies with exponential backoff,
-  `KillMode=` via `setsid` + `killpg`, full stdio sink set.
+  `MAINPID`/`STATUS`), `Restart=` policies with backoff and start limit,
+  `KillMode=` via `setsid` + `killpg`, full stdio sink set. A new daemon
+  takes over the services the previous one left running.
 - D-Bus surface: full `org.freedesktop.systemd1.Manager` interface with
   20+ methods, per-unit `Unit` and `Service` interfaces, signal bridge
   for `UnitNew`/`UnitRemoved`/`JobNew`/`JobRemoved`. Object-path escape
@@ -55,6 +58,17 @@ table.
 **Phase-1 gaps** (filed for later passes — the contracts work, the
 implementations are partial):
 
+- The daemon does not use the dependency engine: `Manager` starts and
+  stops only the unit it is asked for, whatever the `JobMode`.
+- `Condition*=`/`Assert*=`, `Limit*=`, `Nice=` and
+  `SupplementaryGroups=` are parsed and have no effect.
+- The main process of a running `Type=oneshot` is not tracked, so a stop
+  does not reach it and a new daemon does not take it over.
+- A child that opens its own session survives `KillMode=`. Finding it
+  would take a mark in its environment (`INVOCATION_ID=`) and a search
+  through all processes.
+- A stop holds the manager's lock for up to `TimeoutStopSec=`, which
+  blocks every other request.
 - `Manager::start_unit` returns `JobId`, but the bus emits an
   ObjectPath keyed off the *unit*, not a per-job
   `/org/freedesktop/systemd1/job/<id>` object. Per-job objects don't
@@ -65,15 +79,11 @@ implementations are partial):
 - `PropertiesChanged` on `ActiveState`/`SubState` transitions is plumbed
   through `Manager::events` but doesn't reach the per-unit object's
   signal — the bridge hasn't been wired through.
-- `Type=dbus` warns and aliases to `simple`. Real `BusName=` watching is
-  Phase-3.
+- `Type=dbus` is refused. Real `BusName=` watching is Phase-3.
 - Linux abstract namespace `@foo` sockets warn and fall back to
   `/tmp/foo`.
 - `WatchdogSec=` runtime monitoring loop: the initial `READY=1` works,
   but the subsequent watchdog-keepalive loop (kill-on-skip) is Phase-3.
-- Persistent timer fire-on-startup-after-missed: `read_last_fire` /
-  `write_last_fire` exist; the daemon-side wiring to actually replay
-  missed runs at boot is Phase-3.
 - Linux-only resource control (`MemoryMax`, `CPUQuota`, every cgroup
   directive) is parsed and warned; they won't be enforced. Phase-4 may
   approximate some via `sandbox-exec`.
@@ -87,7 +97,7 @@ implementations are partial):
 - `.timer`: `OnCalendar` (full systemd-time syntax — wildcards, lists,
   ranges, steps, weekday prefixes, shortcuts), `OnBootSec`,
   `OnStartupSec`, `OnUnitActiveSec`, `OnUnitInactiveSec`, `OnActiveSec`,
-  `Persistent` (helpers exist), `AccuracySec`, `RandomizedDelaySec`,
+  `Persistent` with catch-up, `AccuracySec`, `RandomizedDelaySec`,
   `Unit=`. `next_fire` algorithm walks minute-by-minute with month-skip.
 - `.path`: kqueue-based watcher. `PathExists`, `PathExistsGlob`,
   `PathChanged`, `PathModified`, `DirectoryNotEmpty`, `MakeDirectory`,
@@ -102,6 +112,8 @@ implementations are partial):
 
 **Phase-2 gaps:**
 
+- The daemon starts neither the `.path` watcher nor the `.socket`
+  listener. Both exist as libraries, with tests of their own.
 - `Accept=yes` on a socket binds and accepts, but the per-connection
   template `foo@N.service` instantiation loop runs only at the listener
   level — the manager-side spawn-on-accept is wired only as a hook, not
@@ -143,7 +155,7 @@ analogue and best-efforts them via `sandbox-exec`:
 - `PrivateTmp=` → unique `TMPDIR` per service + chroot-ish sandbox rule.
 - `PrivateNetwork=` → sandbox-exec network deny (limited; macOS sandbox
   doesn't have proper network namespaces).
-- `LimitNOFILE=` & friends → already work (POSIX `setrlimit`).
+- `LimitNOFILE=` & friends → POSIX `setrlimit`; parsed, not applied yet.
 - Everything else stays parsed-and-warned.
 
 There is no path to honoring `SystemCallFilter=`, capability bounding,
@@ -155,7 +167,8 @@ namespaces, or DynamicUser on macOS. These will keep warning forever.
 
 - `nix/home-manager-module.nix` exposes `systeml.{enable,package,
   logLevel}`. On Darwin: `mkForce`s `systemd.user.enable = true`,
-  neutralises the upstream `assertPlatform "systemd" linux` assertion,
+  drops the upstream `assertPlatform "systemd" linux` assertion (and no
+  other),
   replaces `home.activation.reloadSystemd` with a hook that bootstraps
   `~/Library/LaunchAgents/com.memorici.systeml.plist` and runs
   `nix/sd-switch-shim.nix`.
@@ -167,31 +180,19 @@ namespaces, or DynamicUser on macOS. These will keep warning forever.
 
 **Phase-5 gaps:**
 
-- The plist's `wait4path` references the package's `/bin/systeml` —
-  this assumes it's a static path under the Nix store. Verify on first
-  end-to-end install with a real home-manager generation.
-- The activation hook hasn't been exercised against a real home-manager
-  switch yet (would need a home-manager flake input). End-to-end test
-  is in the todo backlog.
+- `nix flake check` evaluates the module in a real home-manager
+  configuration, but does not run the activation hook.
+- The shim only warns when `systemlctl` fails, so a switch succeeds even
+  if the daemon could not be reached.
 
 ## Cross-cutting backlog
 
-- **Persistent state**: `$XDG_STATE_HOME/systeml/timers/<name>.timer`
-  for `Persistent=yes` is written but not yet *read* on startup. Result:
-  a missed daily timer doesn't replay across daemon restarts.
 - **Journaling**: stdout/stderr go to
   `$XDG_STATE_HOME/systeml/journal/<unit>.{out,err}.log` for `Standard*=
-  journal` and unsupported sinks. There is no `journalctl` equivalent
-  yet — `systemlctl status` just shows the last-line preview path. A
-  `systemlctl logs` subcommand would be a small lift.
-- **Cargo lockfile**: not committed. `nix/package.nix` reads
-  `cargoLock.lockFile = ../Cargo.lock` so a build will create one on
-  first invocation, but a CI build needs it pinned. Add it in the next
-  commit pass.
-- **Integration test harness**: end-to-end (boot daemon, run
-  `systemlctl`, assert state) was validated manually but not codified.
-  A `tests/e2e/` crate that spawns the binaries against a tempdir
-  `XDG_RUNTIME_DIR` would lock this in.
+  journal` and unsupported sinks, 64 to 128 MiB per stream, and
+  `journalctl` reads them. Without `StandardOutput=` they go to the
+  daemon's own log, where systemd would use the journal; that log has no
+  limit.
 - **D-Bus introspection XML**: zbus generates this, but we haven't
   cross-checked the output against upstream's
   `org.freedesktop.systemd1.{Manager,Unit,Service}.xml`. Some method

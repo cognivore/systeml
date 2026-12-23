@@ -1,5 +1,7 @@
 # SystemL
 
+AI-assisted update (status, what works and what does not): model claude-opus-5-6; reasoning effort 25.
+
 A user-mode, systemd-compatible service manager for macOS.
 
 SystemL lets you write `systemd.user.services.foo = { ... }` in
@@ -13,15 +15,16 @@ It is **not** a Linux init replacement — it doesn't try to be PID 1,
 doesn't manage cgroups, and doesn't do anything that requires a kernel
 feature macOS doesn't have. What it does is the chunk of `systemd`
 people actually use day-to-day for personal services: parse the unit
-files, resolve dependencies, supervise processes, fire timers, watch
-paths, hand off socket fds.
+files, supervise processes and fire timers. Dependencies between units,
+path watching and socket activation exist as libraries that the daemon
+does not use yet.
 
 ## Status
 
 | Phase | Surface | Status |
 | ----- | ------- | ------ |
-| 1 | `.service` (simple/oneshot/forking/notify) + dep engine + `[Install]` symlinks + 17-cmd `systemlctl` | ✅ landed in v0.1 |
-| 2 | `.timer` / `.path` / `.socket` / `.target` activation | ✅ landed in v0.1 |
+| 1 | `.service` (simple/oneshot/forking/notify) + dep engine + `[Install]` symlinks + 17-cmd `systemlctl` | ✅, but the daemon does not use the dep engine yet |
+| 2 | `.timer` activation; `.path` / `.socket` / `.target` | timers ✅; the rest is not wired into the daemon |
 | 3 | template units, drop-ins, specifiers (`%n`/`%i`/…), condition evaluation | deferred |
 | 4 | `sandbox-exec` mappings for `Protect*` / `ReadOnly*` / `PrivateTmp` | deferred |
 | 5 | home-manager compat overlay (Nix flake) | ✅ landed in v0.1 |
@@ -41,7 +44,7 @@ upstream ──▶│ systemctl --user / loginctl / systemd-run / …  │
 tools       └────────────────────────────────────────────────┘
                               │  D-Bus (peer-to-peer over unix socket)
                               ▼
-        $XDG_RUNTIME_DIR/systeml/private  (or /private/tmp/systeml-$UID/…)
+        $XDG_RUNTIME_DIR/systeml/private  (or $TMPDIR/systeml-$UID/…)
                               │
             ┌─────────────────┴─────────────────┐
             │   systeml daemon (LaunchAgent)    │
@@ -91,6 +94,13 @@ session lifecycle. From there it does what `systemd --user` does on
 Linux: directly fork/exec child services, hold their fds, watch their
 exit, restart per `Restart=` policy.
 
+Services outlive the daemon: when it crashes or is replaced by a new
+version, the next one takes over what still runs. Two things are lost
+then. How such a process ends cannot be known, so `Restart=on-failure`
+does not apply to it until its next start, and output that went to the
+journal has no reader any more. A running `Type=oneshot` is not taken
+over.
+
 We do **not** translate each unit into its own `.plist`. That's what
 [wayfinder]'s launchd adapter does, and it caps out at a small subset
 of systemd. SystemL needs the full dependency engine, socket
@@ -110,6 +120,7 @@ This produces:
 
 - `target/release/systeml` — the daemon
 - `target/release/systemlctl` — the CLI
+- `target/release/journalctl` — the log reader
 
 You can also `nix build .#systeml` to get a Nix-store build.
 
@@ -144,7 +155,8 @@ EOF
 # 4. Drive it.
 ./target/release/systemlctl is-system-running       # → "running"
 ./target/release/systemlctl list-units              # tabular view
-./target/release/systemlctl enable hello.service    # creates symlink
+SYSTEML_ALLOW_IMPERATIVE_ENABLE=1 \
+  ./target/release/systemlctl enable hello.service  # creates symlink
 ./target/release/systemlctl start hello.service     # runs ExecStart
 ./target/release/systemlctl status hello.service    # full status block
 ./target/release/systemlctl is-active hello.service # exit 0 if active
@@ -233,39 +245,58 @@ systemlctl daemon-reload
 
 Logs land at `$XDG_STATE_HOME/systeml/journal/<unit>.{out,err}.log` for
 units that use `StandardOutput=journal` or one of the unsupported
-sinks. The daemon's own logs go to `~/Library/Logs/systeml.{out,err}.log`
+sinks; read them with `journalctl -u <unit>`. At 64 MiB a file is set
+aside as `<file>.1`, replacing the one before. Without
+`StandardOutput=`, output goes to the daemon's own log, which nothing
+limits. The daemon's own logs go to `~/Library/Logs/systeml.{out,err}.log`
 when run via launchd, or to stderr when run with `--foreground`.
 
 ## What works today
 
-- Every common `[Unit]` / `[Install]` / `[Service]` directive.
+- Parsing of every common `[Unit]` / `[Install]` / `[Service]`
+  directive. What has no effect is listed below.
 - `Type=` `simple`, `exec`, `oneshot`, `forking`, `notify`,
-  `notify-reload`, `idle` (`dbus` aliased to `simple`).
-- Dependency expansion across `Wants`, `Requires`, `BindsTo`, `PartOf`,
-  `Conflicts`, `After`, `Before`, `OnFailure`, `OnSuccess`.
-- All six `JobMode`s (`replace`, `fail`, `isolate`, `flush`,
-  `ignore-dependencies`, `ignore-requirements`).
-- `Restart=` with `RestartSec`, `RestartSteps`, `RestartMaxDelaySec`
-  exponential backoff.
+  `notify-reload`, `idle`. `dbus` is refused: macOS has no system D-Bus.
+- Starting whatever a `.wants/`, `.requires/` or `.upholds/` directory
+  links to when the daemon starts.
+- `Restart=` with `RestartSec`, growing to `RestartMaxDelaySec` over
+  `RestartSteps`, and the `Restart*ExitStatus=` lists. After
+  `StartLimitBurst=` starts within `StartLimitIntervalSec=` (5 in 10 s)
+  a service is given up; a requested start is never refused.
 - `KillMode=` `process` / `control-group` / `mixed` via `setsid` +
-  `killpg`.
+  `killpg`, then `SIGKILL` after `TimeoutStopSec=`. A process that opens
+  a session of its own escapes, since macOS has no cgroups.
+- `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `PATH`, `TMPDIR` and
+  `XDG_RUNTIME_DIR` from the daemon's environment.
 - `Environment=`, `EnvironmentFile=` (with `-` optional), `${VAR}`
   expansion, `PassEnvironment=`, `UnsetEnvironment=`.
-- `User=`/`Group=`/`SupplementaryGroups=`/`UMask=`/`Nice=`.
+- `User=`/`Group=`/`UMask=`.
 - Stdio sinks: `inherit`, `null`, `tty`, `file:`, `append:`,
   `truncate:`, `socket`, `fd:NAME`. `journal*`/`kmsg`/`syslog` route to
   a flat per-unit file under the state dir.
-- Calendar timers (full grammar) plus monotonic triggers.
-- Path watching via kqueue.
-- Socket activation with `LISTEN_FDS` / `LISTEN_PID` / `LISTEN_FDNAMES`
-  fd-passing.
+- Calendar timers (full grammar) plus monotonic triggers, and
+  `Persistent=` catch-up of a run that was missed.
 - `[Install]` symlinks under `$XDG_CONFIG_HOME/systemd/user/`.
 - `systemlctl` subcommands: `start`, `stop`, `restart`, `reload`,
   `enable`, `disable`, `mask`, `unmask`, `is-active`, `is-enabled`,
   `status`, `cat`, `show`, `list-units`, `list-unit-files`,
-  `daemon-reload`, `is-system-running`.
+  `daemon-reload`, `is-system-running`. As with `systemctl`, a name
+  without a suffix means a `.service`.
 
 ## What doesn't (and why)
+
+Not wired into the daemon yet:
+
+- Dependencies between units: `Wants`, `Requires`, `After`, `Conflicts`,
+  `OnFailure` and the rest, and the job modes. `systeml-deps` computes
+  them, but a start or stop concerns only the unit it names.
+- `.path` and `.socket` units. They become active, but nothing watches or
+  listens.
+- `Condition*=` and `Assert*=`, `Limit*=`, `Nice=`,
+  `SupplementaryGroups=`, `WatchdogSec=`.
+- Stopping a `Type=oneshot` service while it runs.
+
+Not possible, or not planned before phase 4:
 
 - Anything cgroup-based (`MemoryLimit`, `CPUQuota`, `IOWeight`,
   `TasksMax`, slices). macOS has no cgroups.
@@ -280,8 +311,8 @@ when run via launchd, or to stderr when run with `--foreground`.
   macOS.
 - `.mount` / `.automount` / `.swap` / `.device` / `.slice` units.
   Parsed for round-trip but never activated.
-- Real `journalctl`. Logs are flat files for now; a `systemlctl logs`
-  subcommand would close the gap.
+- A real journal. Logs are flat files; the `journalctl` that comes with
+  SystemL reads them, but ignores `--since` and `--until`.
 
 All Linux-only directives are **parsed and warned**, never errored —
 the unit still loads. This means existing home-manager configs that
@@ -299,15 +330,17 @@ See [`ROADMAP.md`](ROADMAP.md) for the per-phase backlog.
 ├── ROADMAP.md
 ├── CLAUDE.md               # agent / contributor notes
 ├── crates/
-│   ├── systeml-unit/       # parser + AST (45 tests)
-│   ├── systeml-deps/       # transaction engine (30 tests)
-│   ├── systeml-runtime/    # supervisor + activation (30 tests)
-│   ├── systeml-bus/        # D-Bus surface (10 tests)
-│   ├── systeml/            # daemon binary
+│   ├── systeml-unit/       # parser + AST
+│   ├── systeml-deps/       # transaction engine
+│   ├── systeml-runtime/    # supervisor + activation
+│   ├── systeml-bus/        # D-Bus surface
+│   ├── systeml/            # daemon binary; tests/ runs it end to end
+│   ├── systeml-journal/    # journalctl binary
 │   └── systemlctl/         # CLI binary
 └── nix/
     ├── package.nix         # rustPlatform.buildRustPackage
     ├── home-manager-module.nix   # the compat overlay
+    ├── home-manager-check.nix    # evaluates it in home-manager
     └── sd-switch-shim.nix  # bash shim that mimics sd-switch
 ```
 
@@ -322,6 +355,7 @@ contained behind `nix` crate wrappers); `clippy::all` and
 nix develop --command cargo build --workspace
 nix develop --command cargo test --workspace
 nix develop --command cargo clippy --workspace --all-targets -- -D warnings
+nix flake check
 ```
 
 Commit style is C4 — atomic, non-breaking, first line ≤ 72 chars,
