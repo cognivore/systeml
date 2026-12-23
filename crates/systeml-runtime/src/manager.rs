@@ -343,6 +343,12 @@ impl Manager {
 
         // Apply new units.
         for (name, lu) in new_units {
+            // Say what is ignored, but not again on every reload.
+            if self.units.get(&name).map(|old| &old.warnings) != Some(&lu.warnings) {
+                for w in &lu.warnings {
+                    warn!(unit = %name, line = w.line, "{}", w.message);
+                }
+            }
             // If we already had a status, keep its active/sub but refresh
             // description.
             let st = self

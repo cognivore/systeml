@@ -260,6 +260,17 @@ async fn a_service_that_ignores_sigterm_is_killed_after_the_timeout() {
 }
 
 #[tokio::test]
+async fn directives_without_effect_are_reported_once() {
+    let unit = "[Service]\nExecStart=/bin/sleep 9\nOOMPolicy=continue\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.call("Reload", &()).await;
+    let log = s.log();
+    let reports: Vec<_> = log.lines().filter(|l| l.contains("OOMPolicy")).collect();
+    assert_eq!(reports.len(), 1, "{log}");
+    assert!(reports[0].contains("WARN") && reports[0].contains("main.service"));
+}
+
+#[tokio::test]
 async fn starting_an_active_service_changes_nothing() {
     let s = Systeml::start(&[("main.service", "[Service]\nExecStart=@/main\n")]).await;
     s.script("main", MAIN);
