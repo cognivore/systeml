@@ -53,18 +53,13 @@ impl Listener {
 pub fn bind_all(unit: &SocketUnit) -> Result<Vec<Listener>> {
     let mut out = Vec::new();
     for (i, spec) in unit.listen.iter().enumerate() {
-        match bind_one(spec, unit) {
-            Ok(l) => {
-                let mut l = l;
-                if let Some(name) = &unit.file_descriptor_name {
-                    l.name.clone_from(name);
-                } else if l.name.is_empty() {
-                    l.name = format!("fd{i}");
-                }
-                out.push(l);
-            }
-            Err(e) => return Err(e),
+        let mut l = bind_one(spec, unit)?;
+        if let Some(name) = &unit.file_descriptor_name {
+            l.name.clone_from(name);
+        } else if l.name.is_empty() {
+            l.name = format!("fd{i}");
         }
+        out.push(l);
     }
     Ok(out)
 }

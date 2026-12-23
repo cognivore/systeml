@@ -34,11 +34,7 @@ pub fn next_fire(
             // Skip to Jan 1 of next allowed year.
             let next_year = next_in_set(&spec.year, candidate.year() as u32, 1970, 2199);
             let y = next_year?;
-            if let Some(c) = at_year_start(y as i32, candidate.offset()) {
-                candidate = c;
-            } else {
-                return None;
-            }
+            candidate = at_year_start(y as i32, candidate.offset())?;
             continue;
         }
         // Month.
@@ -47,23 +43,11 @@ pub fn next_fire(
             let next_month = next_in_set(&spec.month, cur, 1, 12);
             match next_month {
                 Some(m) if m > cur => {
-                    if let Some(c) = at_month_start(
-                        candidate.year(),
-                        m,
-                        candidate.offset(),
-                    ) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
+                    candidate = at_month_start(candidate.year(), m, candidate.offset())?;
                 }
                 _ => {
                     // Wrap to January next year.
-                    if let Some(c) = at_year_start(candidate.year() + 1, candidate.offset()) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
+                    candidate = at_year_start(candidate.year() + 1, candidate.offset())?;
                 }
             }
             continue;
@@ -75,30 +59,21 @@ pub fn next_fire(
             let next_day = next_in_set(&spec.day, cur, 1, max_day);
             match next_day {
                 Some(d) if d > cur && d <= max_day => {
-                    if let Some(c) = at_day_start(
+                    candidate = at_day_start(
                         candidate.year(),
                         candidate.month() as u32,
                         d,
                         candidate.offset(),
-                    ) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
+                    )?;
                 }
                 _ => {
                     // Bump month.
                     let new_month = candidate.month() as u32 + 1;
                     if new_month > 12 {
-                        if let Some(c) = at_year_start(candidate.year() + 1, candidate.offset()) {
-                            candidate = c;
-                        } else {
-                            return None;
-                        }
-                    } else if let Some(c) = at_month_start(candidate.year(), new_month, candidate.offset()) {
-                        candidate = c;
+                        candidate = at_year_start(candidate.year() + 1, candidate.offset())?;
                     } else {
-                        return None;
+                        candidate =
+                            at_month_start(candidate.year(), new_month, candidate.offset())?;
                     }
                 }
             }
@@ -113,25 +88,17 @@ pub fn next_fire(
             if new_day > max_day {
                 let new_month = candidate.month() as u32 + 1;
                 if new_month > 12 {
-                    if let Some(c) = at_year_start(candidate.year() + 1, candidate.offset()) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
-                } else if let Some(c) = at_month_start(candidate.year(), new_month, candidate.offset()) {
-                    candidate = c;
+                    candidate = at_year_start(candidate.year() + 1, candidate.offset())?;
                 } else {
-                    return None;
+                    candidate = at_month_start(candidate.year(), new_month, candidate.offset())?;
                 }
-            } else if let Some(c) = at_day_start(
-                candidate.year(),
-                candidate.month() as u32,
-                new_day,
-                candidate.offset(),
-            ) {
-                candidate = c;
             } else {
-                return None;
+                candidate = at_day_start(
+                    candidate.year(),
+                    candidate.month() as u32,
+                    new_day,
+                    candidate.offset(),
+                )?;
             }
             continue;
         }
@@ -140,18 +107,13 @@ pub fn next_fire(
             let cur = candidate.hour() as u32;
             match next_in_set(&spec.hour, cur, 0, 23) {
                 Some(h) if h > cur => {
-                    if let Some(c) = at_hour(candidate, h) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
+                    candidate = at_hour(candidate, h)?;
                 }
                 _ => {
                     // Bump day.
-                    candidate = match candidate.checked_add(time::Duration::days(1)) {
-                        Some(d) => d.replace_time(Time::from_hms(0, 0, 0).ok()?),
-                        None => return None,
-                    };
+                    candidate = candidate
+                        .checked_add(time::Duration::days(1))?
+                        .replace_time(Time::from_hms(0, 0, 0).ok()?);
                 }
             }
             continue;
@@ -161,20 +123,14 @@ pub fn next_fire(
             let cur = candidate.minute() as u32;
             match next_in_set(&spec.minute, cur, 0, 59) {
                 Some(m) if m > cur => {
-                    if let Some(c) = at_minute(candidate, m) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
+                    candidate = at_minute(candidate, m)?;
                 }
                 _ => {
-                    candidate = match candidate.checked_add(time::Duration::hours(1)) {
-                        Some(d) => match d.replace_minute(0).and_then(|d| d.replace_second(0)) {
-                            Ok(d) => d,
-                            Err(_) => return None,
-                        },
-                        None => return None,
-                    };
+                    candidate = candidate
+                        .checked_add(time::Duration::hours(1))?
+                        .replace_minute(0)
+                        .and_then(|d| d.replace_second(0))
+                        .ok()?;
                 }
             }
             continue;
@@ -184,20 +140,13 @@ pub fn next_fire(
             let cur = candidate.second() as u32;
             match next_in_set(&spec.second, cur, 0, 59) {
                 Some(s) if s >= cur => {
-                    if let Some(c) = at_second(candidate, s) {
-                        candidate = c;
-                    } else {
-                        return None;
-                    }
+                    candidate = at_second(candidate, s)?;
                 }
                 _ => {
-                    candidate = match candidate.checked_add(time::Duration::minutes(1)) {
-                        Some(d) => match d.replace_second(0) {
-                            Ok(d) => d,
-                            Err(_) => return None,
-                        },
-                        None => return None,
-                    };
+                    candidate = candidate
+                        .checked_add(time::Duration::minutes(1))?
+                        .replace_second(0)
+                        .ok()?;
                 }
             }
             continue;
@@ -286,7 +235,12 @@ fn at_month_start(year: i32, month: u32, offset: time::UtcOffset) -> Option<Offs
     Some(dt.assume_offset(offset))
 }
 
-fn at_day_start(year: i32, month: u32, day: u32, offset: time::UtcOffset) -> Option<OffsetDateTime> {
+fn at_day_start(
+    year: i32,
+    month: u32,
+    day: u32,
+    offset: time::UtcOffset,
+) -> Option<OffsetDateTime> {
     let m = Month::try_from(month as u8).ok()?;
     let date = Date::from_calendar_date(year, m, day as u8).ok()?;
     let dt = PrimitiveDateTime::new(date, Time::from_hms(0, 0, 0).ok()?);
