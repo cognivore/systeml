@@ -236,56 +236,82 @@ pub fn open_stream_stdio(stream: &StandardStream, unit_name: &str, which: &str) 
     }
 }
 
-/// Per-stream timestamp + journal write-back. Reads `reader` line-by-line,
-/// prepends an RFC3339 wall-clock timestamp, appends to the unit's
-/// journal-fallback file. Spawned per (unit, stream) by the supervisor
-/// when the unit has `StandardOutput=journal` / `StandardError=journal`.
+/// Longest line kept in one piece, as in journald (`LineMax=`).
+const MAX_LINE: u64 = 48 * 1024;
+
+/// Per-stream timestamp + journal write-back. Spawned per (unit, stream) by the
+/// supervisor when the unit has `StandardOutput=journal` /
+/// `StandardError=journal`.
 fn spawn_logger_task<R>(reader: R, path: PathBuf, unit_name: String, which: &'static str)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    use time::format_description::well_known::Rfc3339;
-    use time::OffsetDateTime;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
     tokio::spawn(async move {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        let file = match tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                warn!(
-                    error = %e, path = ?path, unit = %unit_name, which = %which,
-                    "journal logger: open failed"
-                );
-                return;
-            }
-        };
-        let mut writer = tokio::io::BufWriter::new(file);
-        let mut lines = BufReader::new(reader).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    let ts = OffsetDateTime::now_utc()
-                        .format(&Rfc3339)
-                        .unwrap_or_else(|_| String::from("?"));
-                    let entry = format!("{ts} {line}\n");
-                    if writer.write_all(entry.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    let _ = writer.flush().await;
-                }
-                Ok(None) => break,
-                Err(_) => break,
-            }
+        if let Err(error) = copy_to_journal(reader, &path).await {
+            warn!(%error, ?path, unit = %unit_name, which, "reading the output of a service failed");
         }
     });
+}
+
+/// Append every line of `reader` to the file at `path`, after the time in
+/// RFC 3339. Reads to the end whatever the lines contain and whether or not they
+/// can be written: a service whose output nobody reads any more gets SIGPIPE.
+async fn copy_to_journal<R>(reader: R, path: &Path) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use time::format_description::well_known::Rfc3339;
+    use time::OffsetDateTime;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut file = None;
+    let mut writable = true;
+    loop {
+        line.clear();
+        if (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line).await? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let ts = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| String::from("?"));
+        let written = append(&mut file, path, format!("{ts} {text}\n").as_bytes()).await;
+        if let (Err(error), true) = (&written, writable) {
+            warn!(%error, ?path, "journal: lines are lost until the file can be written");
+        }
+        writable = written.is_ok();
+    }
+}
+
+/// Append to the journal file, opening it first if need be.
+async fn append(
+    file: &mut Option<tokio::fs::File>,
+    path: &Path,
+    entry: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut open = match file.take() {
+        Some(open) => open,
+        None => {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await?
+        }
+    };
+    open.write_all(entry).await?;
+    open.flush().await?;
+    *file = Some(open); // Only after a success, so a failure opens it anew.
+    Ok(())
 }
 
 /// Wire up timestamping logger tasks for any stream the unit configured
@@ -479,3 +505,36 @@ pub type ExtraEnv = Vec<(String, String)>;
 
 /// `OsString` alias re-export for callers building env values.
 pub type OsStr = OsString;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lines of a journal file without their times.
+    fn messages(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap();
+        text.lines()
+            .map(|l| l.split_once(' ').unwrap().1.to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn journal_takes_whatever_a_service_prints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal/x.out.log");
+        let long = "x".repeat(MAX_LINE as usize + 1);
+        let output = [b"one\r\nnot \xff UTF-8\n\n".as_slice(), long.as_bytes()].concat();
+        copy_to_journal(output.as_slice(), &path).await.unwrap();
+        let lines = messages(&path);
+        assert_eq!(lines[..3], ["one", "not \u{fffd} UTF-8", ""]);
+        assert_eq!((lines[3].len(), lines[4].len()), (MAX_LINE as usize, 1));
+    }
+
+    #[tokio::test]
+    async fn output_is_read_even_if_the_journal_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = b"one\ntwo\n".as_slice();
+        copy_to_journal(&mut output, dir.path()).await.unwrap();
+        assert!(output.is_empty());
+    }
+}
