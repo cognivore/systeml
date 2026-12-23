@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use systeml_unit::name::UnitKind;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
@@ -57,54 +58,67 @@ struct Cli {
 enum Cmd {
     /// Activate units.
     Start {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Deactivate units.
     Stop {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Restart units.
     Restart {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Reload units (`ExecReload=`).
     Reload {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Enable units (create `[Install]` symlinks).
     Enable {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Disable units.
     Disable {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Mask units (forbid activation).
     Mask {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Unmask units.
     Unmask {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// One-line activity status. Exit 0 if active, 3 otherwise.
     IsActive {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// One-line enabled status. Exit 0 if enabled, 1 otherwise.
     IsEnabled {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Show full status.
     Status {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Print fragment + drop-ins.
     Cat {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// Show unit properties (D-Bus property dump).
     Show {
+        #[arg(value_parser = unit_name)]
         units: Vec<String>,
     },
     /// List loaded units, systemctl-style.
@@ -115,6 +129,17 @@ enum Cmd {
     DaemonReload,
     /// Print system running state. Exit 0 if up.
     IsSystemRunning,
+}
+
+/// A unit as typed on the command line. Like systemctl, a name that ends in no
+/// unit suffix means a service; glob patterns and paths are left alone.
+fn unit_name(typed: &str) -> Result<String, std::convert::Infallible> {
+    let complete = UnitKind::ALL.iter().any(|k| typed.ends_with(k.suffix()));
+    Ok(if complete || typed.contains(['*', '?', '[', '/']) {
+        typed.to_owned()
+    } else {
+        format!("{typed}{}", UnitKind::Service.suffix())
+    })
 }
 
 #[tokio::main]
@@ -697,5 +722,50 @@ fn stringify_value(v: &zbus::zvariant::Value<'_>) -> String {
         Value::Structure(s) => format!("{s:?}"),
         Value::Fd(f) => format!("fd:{f:?}"),
         _ => format!("{v:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// `given`, as every subcommand that takes units understands it.
+    fn understood(given: &str) -> Vec<(String, String)> {
+        let subcommands: Vec<String> = Cli::command()
+            .get_subcommands()
+            .filter(|c| c.get_arguments().any(|a| a.get_id() == "units"))
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        subcommands
+            .into_iter()
+            .map(|name| {
+                let all = Cli::command().get_matches_from(["systemlctl", &name, given]);
+                let (_, args) = all.subcommand().unwrap();
+                let unit = args.get_one::<String>("units").unwrap().clone();
+                (name, unit)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_name_without_a_unit_suffix_is_a_service() {
+        for (given, wanted) in [
+            ("omfp", "omfp.service"),
+            ("backup@home", "backup@home.service"),
+            ("org.example.App", "org.example.App.service"),
+            ("omfp.service", "omfp.service"),
+            ("daily.timer", "daily.timer"),
+            ("default.target", "default.target"),
+            ("omf*", "omf*"),
+            ("omf?", "omf?"),
+            ("[a-o]mfp", "[a-o]mfp"),
+        ] {
+            let all = understood(given);
+            assert_eq!(all.len(), 13);
+            for (subcommand, unit) in all {
+                assert_eq!(unit, wanted, "systemlctl {subcommand} {given}");
+            }
+        }
     }
 }
