@@ -401,6 +401,7 @@ fn parse_service(
     let UnitTypeData::Service(ref mut svc) = unit.kind else { unreachable!() };
     svc.restart_sec = ServiceUnit::DEFAULT_RESTART_SEC;
     svc.guess_main_pid = true;
+    svc.send_sigkill = true;
 
     let Some(entries) = ini.sections.get("Service") else { return Ok(()) };
     for e in entries {

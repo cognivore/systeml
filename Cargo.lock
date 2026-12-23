@@ -1185,14 +1185,17 @@ dependencies = [
  "libc",
  "nix",
  "once_cell",
+ "serde",
  "systeml-bus",
  "systeml-deps",
  "systeml-runtime",
  "systeml-unit",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]

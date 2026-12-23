@@ -1,0 +1,237 @@
+//! What the daemon does to real processes.
+//!
+//! Every test runs the `systeml` binary on temporary directories of its own
+//! and drives it over its bus socket. Services report through files, and the
+//! tests wait for conditions rather than for a fixed time.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{kill, killpg, Signal};
+use nix::unistd::Pid;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Systeml {
+    dir: tempfile::TempDir,
+    daemon: Child,
+}
+
+impl Systeml {
+    /// A running daemon that has loaded `units`, given as (file name,
+    /// contents). `@` in the contents stands for the test's directory.
+    async fn start(units: &[(&str, &str)]) -> Self {
+        // Not `$TMPDIR`: a socket path holds only 104 bytes.
+        let dir = tempfile::Builder::new()
+            .prefix("sml")
+            .tempdir_in("/tmp")
+            .unwrap();
+        for sub in ["run", "state", "home", "config/systemd/user"] {
+            fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let daemon = spawn_daemon(dir.path());
+        let this = Self { dir, daemon };
+        for (name, body) in units {
+            this.write_unit(name, body);
+        }
+        this.ready().await;
+        this.call("Reload", &()).await;
+        this
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn unit_path(&self, name: &str) -> PathBuf {
+        self.path("config/systemd/user").join(name)
+    }
+
+    fn expand(&self, body: &str) -> String {
+        body.replace('@', self.dir.path().to_str().unwrap())
+    }
+
+    fn write_unit(&self, name: &str, body: &str) {
+        fs::write(self.unit_path(name), self.expand(body)).unwrap();
+    }
+
+    /// An executable shell script `name` in the test's directory.
+    fn script(&self, name: &str, body: &str) {
+        let body = format!("#!/bin/sh\n{}\n", self.expand(body));
+        fs::write(self.path(name), body).unwrap();
+        fs::set_permissions(self.path(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    async fn ready(&self) {
+        let socket = self.path("run/systeml/private");
+        let end = Instant::now() + PATIENCE;
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert!(Instant::now() < end, "no bus socket; log:\n{}", self.log());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn call<B>(&self, method: &str, body: &B) -> zbus::Message
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let socket = self.path("run/systeml/private");
+        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let bus = zbus::connection::Builder::unix_stream(stream)
+            .p2p()
+            .auth_mechanism(zbus::AuthMechanism::External)
+            .build()
+            .await
+            .unwrap();
+        bus.call_method(
+            None::<&str>,
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            method,
+            body,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method}: {e}; log:\n{}", self.log()))
+    }
+
+    async fn job(&self, method: &str, unit: &str) {
+        self.call(method, &(unit, "replace")).await;
+    }
+
+    /// `ActiveState/SubState`.
+    async fn state(&self, unit: &str) -> String {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            zbus::zvariant::OwnedObjectPath,
+            u32,
+            String,
+            zbus::zvariant::OwnedObjectPath,
+        );
+        let reply = self.call("ListUnits", &()).await;
+        let rows: Vec<Row> = reply.body().deserialize().unwrap();
+        rows.iter()
+            .find(|r| r.0 == unit)
+            .map_or_else(|| "not loaded".to_owned(), |r| format!("{}/{}", r.3, r.4))
+    }
+
+    async fn wait_state(&self, unit: &str, wanted: &str) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let state = self.state(unit).await;
+            if state == wanted {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "{unit} is {state}, not {wanted}; log:\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The lines services wrote to `name`, once there are at least `n`.
+    async fn lines(&self, name: &str, n: usize) -> Vec<String> {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let lines = self.lines_now(name);
+            if lines.len() >= n {
+                return lines;
+            }
+            assert!(
+                Instant::now() < end,
+                "{name} has {} of {n} lines; log:\n{}",
+                lines.len(),
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn lines_now(&self, name: &str) -> Vec<String> {
+        let text = fs::read_to_string(self.path(name)).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// The `nth` (from 1) pid noted in `name`.
+    async fn pid(&self, name: &str, nth: usize) -> i32 {
+        self.lines(name, nth).await[nth - 1].parse().unwrap()
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.path("daemon.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Systeml {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        // Services run in sessions of their own and note their pids in files.
+        for entry in fs::read_dir(self.dir.path()).into_iter().flatten().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "pids") {
+                let pids = fs::read_to_string(entry.path()).unwrap_or_default();
+                for pid in pids.lines().filter_map(|l| l.parse().ok()) {
+                    let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+                    let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+fn spawn_daemon(dir: &Path) -> Child {
+    let log = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("daemon.log"))
+        .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_systeml"))
+        .args(["--foreground", "--log-level", "debug"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap()
+}
+
+fn alive(pid: i32) -> bool {
+    kill(Pid::from_raw(pid), None).is_ok()
+}
+
+async fn gone(pid: i32) {
+    let end = Instant::now() + PATIENCE;
+    while alive(pid) {
+        assert!(Instant::now() < end, "process {pid} is still running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Runs until it is told to stop, noting its pid in `main.pids`.
+const MAIN: &str = "echo $$ >> @/main.pids; while :; do sleep 0.05; done";
+
+#[tokio::test]
+async fn a_service_that_ignores_sigterm_is_killed_after_the_timeout() {
+    let unit = "[Service]\nExecStart=@/main\nTimeoutStopSec=200ms\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", &format!("trap '' TERM; {MAIN}"));
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 1).await;
+    s.job("StopUnit", "main.service").await;
+    s.wait_state("main.service", "inactive/dead").await;
+    gone(pid).await;
+}

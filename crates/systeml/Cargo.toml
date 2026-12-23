@@ -29,5 +29,10 @@ libc               = { workspace = true }
 once_cell          = { workspace = true }
 dirs               = { workspace = true }
 
+[dev-dependencies]
+serde    = { workspace = true }
+tempfile = { workspace = true }
+zbus     = { workspace = true, features = ["p2p"] }
+
 [lints]
 workspace = true
