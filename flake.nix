@@ -8,6 +8,11 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Only for `checks`: the module is evaluated in the real thing.
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -16,6 +21,7 @@
       nixpkgs,
       flake-utils,
       rust-overlay,
+      home-manager,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
@@ -49,6 +55,11 @@
         packages = {
           default = self.packages.${system}.systeml;
           systeml = pkgs.callPackage ./nix/package.nix { };
+        };
+
+        checks.home-manager-module = pkgs.callPackage ./nix/home-manager-check.nix {
+          inherit home-manager;
+          module = self.homeManagerModules.default;
         };
 
         formatter = pkgs.nixfmt-rfc-style;

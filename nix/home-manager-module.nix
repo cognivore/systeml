@@ -134,6 +134,19 @@ in
     };
   };
 
+  # home-manager's systemd module asserts `lib.platforms.linux` as soon as
+  # `systemd.user.enable` is on. SystemL supplies the activation logic that
+  # assertion stands for, so exactly that one is dropped; every other module's
+  # assertions stay. Should home-manager reword it, evaluation fails with its
+  # message instead of passing silently.
+  options.assertions = mkOption {
+    apply =
+      let
+        linuxOnly = (lib.hm.assertions.assertPlatform "systemd" pkgs lib.platforms.linux).message;
+      in
+      if isDarwin && cfg.enable then lib.filter (a: a.assertion || a.message != linuxOnly) else lib.id;
+  };
+
   # ---------------------------------------------------------------------------
   # Config
   # ---------------------------------------------------------------------------
@@ -159,18 +172,6 @@ in
     # `pkgs.stdenv.isLinux`, which means every option underneath it would
     # otherwise be inert on Darwin. mkForce wins over the upstream default.
     systemd.user.enable = mkForce true;
-
-    # Upstream asserts `lib.platforms.linux` for the systemd module. That
-    # assertion fires on Darwin even when the user has no services defined,
-    # because the module is imported unconditionally. We replace the
-    # assertions list with a passing one — only safe to do because we've
-    # taken responsibility for the activation logic ourselves below.
-    assertions = mkForce [
-      {
-        assertion = true;
-        message = "systeml: overriding systemd platform assertion on Darwin";
-      }
-    ];
 
     # Replace upstream's `home.activation.reloadSystemd` (defined in
     # home-manager/modules/systemd.nix, lines 495–554). We keep the same
