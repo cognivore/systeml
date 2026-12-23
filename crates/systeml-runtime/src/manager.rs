@@ -168,6 +168,28 @@ impl Manager {
         });
     }
 
+    /// Take over the services an earlier daemon left running, so that they are
+    /// not started a second time. For the start of the daemon, before
+    /// [`Self::activate_enabled_units`].
+    pub async fn adopt_running_services(&mut self) {
+        let services: Vec<_> = self
+            .services
+            .iter()
+            .map(|(name, runner)| (name.clone(), Arc::clone(runner)))
+            .collect();
+        for (name, runner) in services {
+            let cycle = runner.begin_cycle();
+            let Some(pid) = runner.adopt(cycle).await else {
+                continue;
+            };
+            info!(unit = %name, pid, "took over a running service");
+            self.mark_state(&name, ActiveState::Active, "running");
+            if let Some(manager) = self.self_weak.clone() {
+                crate::service::supervise::spawn(manager, runner, name, cycle).await;
+            }
+        }
+    }
+
     /// Auto-activate every loaded unit that has an enable-link
     /// (`<target>.wants/<unit>`, `.requires/`, or `.upholds/`) in any
     /// search path. Mirrors what systemd PID 1 does at boot when it
@@ -689,7 +711,7 @@ impl Manager {
         if !runner.is_current(cycle) {
             return;
         }
-        if let Some(pid) = runner.main_pid.lock().await.take() {
+        if let Some(pid) = runner.release_main().await {
             runner.kill_leftovers(pid);
         }
         // The policy is that of the present definition; a unit whose file is

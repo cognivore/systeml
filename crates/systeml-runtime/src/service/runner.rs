@@ -15,6 +15,7 @@
 use crate::exec::{build_command, resolve_environment, setup_journal_loggers};
 use crate::service::notify::{bind_socket, NotifyMessage};
 use crate::service::pid_file::read_with_retry;
+use crate::service::record;
 use crate::state::ActiveState;
 use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, VecDeque};
@@ -84,8 +85,9 @@ pub struct Run {
 pub enum End {
     /// It exited or was killed.
     Exited(ExitStatus),
-    /// It is gone, but it was no child of ours, so nobody can tell how it
-    /// ended. That counts as success, as before.
+    /// It is gone, but it was no child of ours (a `Type=forking` daemon, or a
+    /// service taken over from an earlier daemon), so nobody can tell how it
+    /// ended. That counts as success.
     Vanished,
     /// The start failed.
     NotStarted,
@@ -168,6 +170,10 @@ impl ServiceRunner {
         if self.is_current(cycle) {
             *main_pid = Some(pid);
             *self.child.lock().await = child;
+            if let Err(error) = record::write(&self.unit, pid) {
+                warn!(unit = %self.unit, pid, %error,
+                    "could not note the main process; a new daemon would start it again");
+            }
             return true;
         }
         drop(main_pid);
@@ -301,6 +307,21 @@ impl ServiceRunner {
         })
     }
 
+    /// Take over the process an earlier daemon left running, if there is one.
+    pub async fn adopt(&self, cycle: Cycle) -> Option<i32> {
+        let pid = record::running(&self.unit)?;
+        *self.main_pid.lock().await = Some(pid);
+        self.enter(cycle, ActiveState::Active, "running").await;
+        Some(pid)
+    }
+
+    /// The main process is no more: forget it, and return what its pid was.
+    pub async fn release_main(&self) -> Option<i32> {
+        let pid = self.main_pid.lock().await.take();
+        record::remove(&self.unit);
+        pid
+    }
+
     /// End a start that got stuck halfway: the program could not be run, or
     /// it did not report readiness in time. Nothing of it may stay behind,
     /// since the unit can be started again.
@@ -310,6 +331,7 @@ impl ServiceRunner {
             return;
         }
         let (pid, child) = (main_pid.take(), self.child.lock().await.take());
+        record::remove(&self.unit);
         drop(main_pid);
         if let Some(pid) = pid {
             Target::ProcessGroup(pid).send(nix::sys::signal::Signal::SIGKILL);
@@ -595,8 +617,7 @@ impl ServiceRunner {
 
         *self.state.lock().await = ActiveState::Inactive;
         *self.sub.lock().await = "dead".into();
-        *self.main_pid.lock().await = None;
-        *self.child.lock().await = None;
+        self.release_main().await;
         Ok(())
     }
 

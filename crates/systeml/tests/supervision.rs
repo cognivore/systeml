@@ -42,6 +42,21 @@ impl Systeml {
         this
     }
 
+    /// End the daemon with `signal` and start another in its place.
+    async fn replace_daemon(&mut self, signal: Signal) {
+        kill(Pid::from_raw(self.daemon.id() as i32), signal).unwrap();
+        self.daemon.wait().unwrap();
+        self.daemon = spawn_daemon(self.dir.path());
+        self.ready().await;
+    }
+
+    /// Make `default.target` want a unit, as home-manager does.
+    fn enable(&self, unit: &str) {
+        let wants = self.unit_path("default.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        std::os::unix::fs::symlink(self.unit_path(unit), wants.join(unit)).unwrap();
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -456,4 +471,32 @@ async fn nothing_of_a_killed_service_is_left_when_it_restarts() {
     kill(Pid::from_raw(main), Signal::SIGKILL).unwrap();
     s.pid("main.pids", 2).await;
     gone(child).await;
+}
+
+#[tokio::test]
+async fn a_new_daemon_takes_over_running_services() {
+    let mut s = Systeml::start(&[("main.service", "[Service]\nExecStart=@/main\n")]).await;
+    s.script("main", MAIN);
+    s.enable("main.service");
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 1).await;
+    for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+        s.replace_daemon(signal).await;
+        assert_eq!(s.state("main.service").await, "active/running");
+        s.stays_at("main.pids", 1).await;
+        assert!(alive(pid));
+    }
+    s.job("StopUnit", "main.service").await;
+    gone(pid).await;
+    // What ended while no daemon looked is started anew.
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 2).await;
+    s.wait_state("main.service", "active/running").await;
+    kill(Pid::from_raw(s.daemon.id() as i32), Signal::SIGKILL).unwrap();
+    s.daemon.wait().unwrap();
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    gone(pid).await;
+    s.daemon = spawn_daemon(s.dir.path());
+    s.ready().await;
+    s.pid("main.pids", 3).await;
 }

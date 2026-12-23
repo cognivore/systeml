@@ -77,6 +77,8 @@ async fn main() -> Result<()> {
             warn!(error = %e, "initial daemon-reload failed");
         }
         info!(units = m.units.len(), "units loaded");
+        // A crash or an upgrade of the daemon leaves its services running.
+        m.adopt_running_services().await;
         // Boot-time activation: start every unit with a `<target>.wants/`
         // (or .requires/.upholds) symlink. Without this, daemon restarts
         // (e.g. via `launchctl kickstart -k` after a binary refresh) leave
