@@ -5,6 +5,7 @@
 //! consume. Every `start`/`stop`/`enable`/`reload` flows through here.
 
 use crate::install;
+use crate::service::runner::{Cycle, End};
 use crate::service::ServiceRunner;
 use crate::state::{ActiveState, LoadState, UnitStatus};
 use crate::timer::firing::{TimerControl, TimerControlSender};
@@ -15,11 +16,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use systeml_deps::{JobId, JobMode, JobOutcome, JobType};
 use systeml_unit::name::UnitKind;
+use systeml_unit::service::ProcessOutcome;
 use systeml_unit::{
     is_activatable, load_unit_in, search::user_search_paths, LoadedUnit, UnitName, UnitTypeData,
 };
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+
+/// Sub-state of a service between its end and its automatic restart.
+const AUTO_RESTART: &str = "auto-restart";
 
 /// Why an enable/disable operation made a change. Mirrors systemd's
 /// `UnitFileChange` struct: `(type, target, source)`.
@@ -235,12 +240,14 @@ impl Manager {
         let _ = self.events.send(UnitEvent::UnitNew(name));
     }
 
-    /// Whether a unit is active or on its way there.
+    /// Whether a unit is active or on its way there. A service that waits for
+    /// its automatic restart is not: a requested start need not wait.
     fn is_up(&self, name: &UnitName) -> bool {
+        let status = self.unit_status(name);
         matches!(
-            self.unit_status(name).active,
+            status.active,
             ActiveState::Active | ActiveState::Activating | ActiveState::Reloading
-        )
+        ) && status.sub != AUTO_RESTART
     }
 
     /// Look up the live status of a unit.
@@ -582,6 +589,7 @@ impl Manager {
             return Ok(id);
         }
         if name.kind == UnitKind::Service {
+            self.forget_restarts(&name).await;
             self.spawn_service_start(name, mode, id)?;
             return Ok(id);
         }
@@ -618,6 +626,7 @@ impl Manager {
         let events = self.events.clone();
         let cycle = runner.begin_cycle();
         tokio::spawn(async move {
+            runner.count_start().await;
             let outcome_result = runner.start_in(cycle).await;
             if let Err(e) = &outcome_result {
                 warn!(unit = %name, error = format!("{e:#}"), "start failed");
@@ -631,7 +640,10 @@ impl Manager {
                     let active = *runner.state.lock().await;
                     let sub = runner.sub.lock().await.clone();
                     mgr.mark_state(&name, active, &sub);
-                    if active == ActiveState::Active
+                    if active == ActiveState::Failed {
+                        mgr.service_ended(name.clone(), runner, cycle, End::NotStarted)
+                            .await;
+                    } else if active == ActiveState::Active
                         && runner.svc.service_type != systeml_unit::service::ServiceType::Oneshot
                     {
                         let manager = Arc::downgrade(&arc);
@@ -656,6 +668,65 @@ impl Manager {
             });
         });
         Ok(())
+    }
+
+    /// A requested start begins the `RestartSteps=` ramp anew.
+    async fn forget_restarts(&self, name: &UnitName) {
+        if let Some(runner) = self.services.get(name) {
+            *runner.restarts.lock().await = 0;
+        }
+    }
+
+    /// The main process of a service ended by itself, or never came up:
+    /// publish the state and apply `Restart=`. A no-op if `cycle` is over.
+    pub(crate) async fn service_ended(
+        &mut self,
+        name: UnitName,
+        runner: Arc<ServiceRunner>,
+        cycle: Cycle,
+        end: End,
+    ) {
+        if !runner.is_current(cycle) {
+            return;
+        }
+        *runner.main_pid.lock().await = None;
+        // The policy is that of the present definition; a unit whose file is
+        // gone has none.
+        let loaded = self.unit_status(&name).load == LoadState::Loaded;
+        let delay = match self.services.get(&name).filter(|_| loaded) {
+            Some(defined) => defined.restart_delay(end).await,
+            None => None,
+        };
+        let (active, sub) = match (delay, end.outcome(&runner.svc)) {
+            (Some(_), _) => (ActiveState::Activating, AUTO_RESTART),
+            (None, ProcessOutcome::ExitedSuccess) => (ActiveState::Inactive, "dead"),
+            (None, _) => (ActiveState::Failed, "failed"),
+        };
+        info!(unit = %name, ?end, ?active, sub, restart_in = ?delay, "service ended");
+        runner.enter(cycle, active, sub).await;
+        self.mark_state(&name, active, sub);
+        let (Some(delay), Some(manager)) = (delay, self.self_weak.clone()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            let mut manager = manager.write().await;
+            if runner.is_current(cycle) {
+                *runner.restarts.lock().await += 1;
+                let id = manager.alloc_job_id();
+                let _ = manager.events.send(UnitEvent::JobNew {
+                    id,
+                    unit: name.clone(),
+                    kind: JobType::Start,
+                });
+                if let Err(e) = manager.spawn_service_start(name.clone(), JobMode::Replace, id) {
+                    warn!(unit = %name, error = %e, "no automatic restart");
+                }
+            }
+        });
     }
 
     /// Stop a unit.
@@ -687,6 +758,7 @@ impl Manager {
         });
         let _ = self.run_stop(&name).await;
         if name.kind == UnitKind::Service {
+            self.forget_restarts(&name).await;
             self.spawn_service_start(name, mode, id)?;
             return Ok(id);
         }

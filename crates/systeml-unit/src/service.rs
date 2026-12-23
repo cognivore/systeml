@@ -331,7 +331,7 @@ pub struct ServiceUnit {
     /// `StartLimitIntervalSec=`.
     pub start_limit_interval_sec: Option<SdDuration>,
     /// `StartLimitBurst=`.
-    pub start_limit_burst: u32,
+    pub start_limit_burst: Option<u32>,
     /// `StartLimitAction=`.
     pub start_limit_action: Option<String>,
 
@@ -438,6 +438,11 @@ impl ServiceUnit {
     /// Default `RestartSec=` per systemd: 100ms.
     pub const DEFAULT_RESTART_SEC: SdDuration =
         SdDuration::Finite(Duration::from_millis(100));
+    /// Default `StartLimitIntervalSec=` per systemd: 10s.
+    pub const DEFAULT_START_LIMIT_INTERVAL_SEC: SdDuration =
+        SdDuration::Finite(Duration::from_secs(10));
+    /// Default `StartLimitBurst=` per systemd: 5.
+    pub const DEFAULT_START_LIMIT_BURST: u32 = 5;
     /// Default `TimeoutStartSec=` per systemd: 90s.
     pub const DEFAULT_TIMEOUT_START_SEC: SdDuration =
         SdDuration::Finite(Duration::from_secs(90));

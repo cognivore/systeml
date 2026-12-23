@@ -334,3 +334,85 @@ async fn gone_but_last(s: &Systeml) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn restart_on_failure_replaces_a_killed_service_after_restart_sec() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=on-failure\nRestartSec=400ms\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 1).await;
+    s.wait_state("main.service", "active/running").await;
+    let killed = Instant::now();
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    s.wait_state("main.service", "activating/auto-restart").await;
+    s.pid("main.pids", 2).await;
+    assert!(killed.elapsed() >= Duration::from_millis(400));
+    s.wait_state("main.service", "active/running").await;
+}
+
+#[tokio::test]
+async fn restart_on_failure_leaves_a_clean_end_alone() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=on-failure\nRestartSec=10ms\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", "echo $$ >> @/main.pids");
+    s.job("StartUnit", "main.service").await;
+    s.wait_state("main.service", "inactive/dead").await;
+    s.stays_at("main.pids", 1).await;
+    // Someone else's SIGTERM is a clean end too.
+    s.script("main", &format!("exec 2>/dev/null; {MAIN}"));
+    s.job("StartUnit", "main.service").await;
+    kill(Pid::from_raw(s.pid("main.pids", 2).await), Signal::SIGTERM).unwrap();
+    s.wait_state("main.service", "inactive/dead").await;
+    s.stays_at("main.pids", 2).await;
+}
+
+#[tokio::test]
+async fn a_service_that_keeps_failing_is_given_up() {
+    let always = "[Service]\nExecStart=@/always\nRestart=on-failure\nRestartSec=10ms\n";
+    let twice = "[Unit]\nStartLimitBurst=2\n[Service]\nExecStart=@/twice\nRestart=always\n";
+    let s = Systeml::start(&[("always.service", always), ("twice.service", twice)]).await;
+    s.script("always", "echo $$ >> @/always.pids; exit 3");
+    s.script("twice", "echo $$ >> @/twice.pids; exit 3");
+    s.job("StartUnit", "always.service").await;
+    s.job("StartUnit", "twice.service").await;
+    s.wait_state("always.service", "failed/failed").await;
+    s.wait_state("twice.service", "failed/failed").await;
+    s.stays_at("always.pids", 5).await;
+    assert_eq!(s.lines_now("twice.pids").len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_prevents_the_automatic_restart() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=always\nRestartSec=400ms\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", "echo $$ >> @/main.pids; exit 3");
+    s.job("StartUnit", "main.service").await;
+    s.wait_state("main.service", "activating/auto-restart").await;
+    s.job("StopUnit", "main.service").await;
+    s.stays_at("main.pids", 1).await;
+    // Nor does a service that ends because of the stop come back, not even
+    // when its definition was reloaded in the meantime.
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    s.pid("main.pids", 2).await;
+    s.call("Reload", &()).await;
+    s.job("StopUnit", "main.service").await;
+    s.stays_at("main.pids", 2).await;
+    assert_eq!(s.state("main.service").await, "inactive/dead");
+}
+
+#[tokio::test]
+async fn an_automatic_restart_uses_the_reloaded_definition() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=on-failure\nRestartSec=10ms\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 1).await;
+    s.wait_state("main.service", "active/running").await;
+    s.script("new", "echo $$ >> @/new.pids; while :; do sleep 0.05; done");
+    s.write_unit("main.service", &unit.replace("@/main", "@/new"));
+    s.call("Reload", &()).await;
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+    s.pid("new.pids", 1).await;
+}

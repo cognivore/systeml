@@ -341,6 +341,12 @@ fn apply_unit_section(
         "SuccessAction" => unit.success_action = Some(v.to_owned()),
         "RebootArgument" => unit.reboot_argument = Some(v.to_owned()),
         "SourcePath" => unit.source_path = Some(PathBuf::from(v)),
+        k if k.starts_with("StartLimit") => {
+            // Only services are restarted, so other units have no use for it.
+            if let UnitTypeData::Service(svc) = &mut unit.kind {
+                apply_start_limit(path, "Unit", svc, e)?;
+            }
+        }
         // Conditions / asserts.
         k if k.starts_with("Condition") => {
             let c = Condition::parse(&k["Condition".len()..], v)
@@ -391,6 +397,28 @@ fn apply_install_section(
 }
 
 // ---------- [Service] ----------
+
+/// Apply a `StartLimit*=` entry. False if there is no such directive.
+fn apply_start_limit(
+    path: &Path,
+    section: &'static str,
+    svc: &mut ServiceUnit,
+    e: &crate::ini::Entry,
+) -> Result<bool, ParseError> {
+    let v = e.value.as_str();
+    match e.key.as_str() {
+        "StartLimitIntervalSec" | "StartLimitInterval" => {
+            svc.start_limit_interval_sec =
+                Some(parse_duration(v, 1).map_err(|r| bad(path, section, e, r))?);
+        }
+        "StartLimitBurst" => {
+            svc.start_limit_burst = Some(v.parse().map_err(|_| bad(path, section, e, "u32"))?);
+        }
+        "StartLimitAction" => svc.start_limit_action = Some(v.to_owned()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
 
 fn parse_service(
     ini: &Ini,
@@ -509,14 +537,8 @@ fn parse_service(
                 svc.watchdog_sec =
                     Some(parse_duration(v, 1).map_err(|r| bad(path, "Service", e, r))?);
             }
-            "StartLimitIntervalSec" | "StartLimitInterval" => {
-                svc.start_limit_interval_sec =
-                    Some(parse_duration(v, 1).map_err(|r| bad(path, "Service", e, r))?);
-            }
-            "StartLimitBurst" => {
-                svc.start_limit_burst = v.parse().map_err(|_| bad(path, "Service", e, "u32"))?;
-            }
-            "StartLimitAction" => svc.start_limit_action = Some(v.to_owned()),
+            // Where these were before systemd 230.
+            k if k.starts_with("StartLimit") && apply_start_limit(path, "Service", svc, e)? => {}
             "Environment" => svc
                 .environment
                 .extend(parse_environment_line(v).map_err(|r| bad(path, "Service", e, r))?),
@@ -963,6 +985,25 @@ mod tests {
         let p = parse_unit_str("foo.service".parse().unwrap(), src, None).unwrap();
         assert!(p.warnings.iter().any(|w| w.message.contains("PrivateTmp")));
         assert!(p.warnings.iter().any(|w| w.message.contains("MemoryMax")));
+    }
+
+    #[test]
+    fn start_limit_belongs_to_unit_and_formerly_to_service() {
+        for src in [
+            "[Unit]\nStartLimitBurst=2\nStartLimitIntervalSec=1min\n[Service]\nExecStart=/bin/true\n",
+            "[Service]\nStartLimitBurst=2\nStartLimitInterval=1min\nExecStart=/bin/true\n",
+        ] {
+            let p = parse_unit_str("foo.service".parse().unwrap(), src, None).unwrap();
+            let UnitTypeData::Service(svc) = &p.unit.kind else {
+                panic!()
+            };
+            assert_eq!(svc.start_limit_burst, Some(2));
+            assert_eq!(
+                svc.start_limit_interval_sec.unwrap().as_std().as_secs(),
+                60
+            );
+            assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        }
     }
 
     #[test]

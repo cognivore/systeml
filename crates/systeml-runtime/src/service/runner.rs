@@ -3,10 +3,10 @@
 //! Layered:
 //! 1. `start()` runs `ExecCondition`, `ExecStartPre`, then `ExecStart`,
 //!    waits for readiness per `Type=`, then runs `ExecStartPost`.
-//! 2. While running, `ServiceRunner` listens for child exit + (for notify)
-//!    `sd_notify` traffic.
-//! 3. On exit, applies `Restart=` policy with `RestartSec=` backoff and
-//!    `RestartSteps=` exponential ramp.
+//! 2. The supervisor task (`supervise.rs`) waits for the main process.
+//! 3. When it ends, `restart_delay()` applies the `Restart=` policy with its
+//!    `StartLimitBurst=` and the `RestartSec=` to `RestartMaxDelaySec=` ramp;
+//!    the manager starts the service again.
 //! 4. `stop()` runs `ExecStop`, sends `KillSignal`, then `SIGKILL` after
 //!    `TimeoutStopSec`.
 
@@ -17,7 +17,8 @@ use crate::service::notify::{bind_socket, NotifyMessage};
 use crate::service::pid_file::read_with_retry;
 use crate::state::ActiveState;
 use anyhow::{anyhow, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use systeml_unit::UnitName;
 use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
-use tracing::info;
+use tracing::warn;
 
 /// Outcome of one supervised `start()` cycle.
 #[derive(Debug, Clone)]
@@ -71,11 +72,35 @@ pub struct Run {
     pub sub: Mutex<String>,
     /// Last status message reported via `sd_notify(STATUS=)`.
     pub status: Mutex<Option<String>>,
-    /// Most recent restart count (for backoff).
+    /// Automatic restarts since the last requested start (for backoff).
     pub restarts: Mutex<u32>,
-    /// Last process outcome (used for `Restart=` decisions).
-    pub last_outcome: Mutex<Option<ProcessOutcome>>,
+    /// The latest starts, for `StartLimitBurst=`; the oldest first.
+    starts: Mutex<VecDeque<Instant>>,
     cycle: AtomicU64,
+}
+
+/// How the main process of a service came to its end.
+#[derive(Debug, Clone, Copy)]
+pub enum End {
+    /// It exited or was killed.
+    Exited(ExitStatus),
+    /// It is gone, but it was no child of ours, so nobody can tell how it
+    /// ended. That counts as success, as before.
+    Vanished,
+    /// The start failed.
+    NotStarted,
+}
+
+impl End {
+    /// What this means for a service defined by `svc`.
+    #[must_use]
+    pub fn outcome(self, svc: &ServiceUnit) -> ProcessOutcome {
+        match self {
+            Self::Exited(status) => classify_exit(status, svc),
+            Self::Vanished => ProcessOutcome::ExitedSuccess,
+            Self::NotStarted => ProcessOutcome::ExitedNonZero,
+        }
+    }
 }
 
 /// One life of a service: from a start until the next start or stop. Work that
@@ -101,7 +126,7 @@ impl ServiceRunner {
             sub: Mutex::new("dead".into()),
             status: Mutex::new(None),
             restarts: Mutex::new(0),
-            last_outcome: Mutex::new(None),
+            starts: Mutex::new(VecDeque::new()),
             cycle: AtomicU64::new(0),
         });
         Arc::new(Self { unit, svc, run })
@@ -578,69 +603,105 @@ impl ServiceRunner {
         Ok(())
     }
 
-    /// Compute the next restart delay in `RestartSec` *exponential* backoff.
-    pub async fn next_restart_delay(&self) -> Duration {
-        let base = match self.svc.restart_sec {
-            systeml_unit::SdDuration::Finite(d) => d,
-            systeml_unit::SdDuration::Infinity => Duration::from_secs(60 * 60 * 24),
-        };
-        let n = *self.restarts.lock().await;
-        if self.svc.restart_steps == 0 || n == 0 {
-            return base;
+    /// Note a start, automatic or not, for `StartLimitBurst=`.
+    pub async fn count_start(&self) {
+        let mut starts = self.starts.lock().await;
+        starts.push_back(Instant::now());
+        while starts.len() > self.start_limit().1 {
+            starts.pop_front();
         }
-        // Exponential: base * 2^(min(n, restart_steps-1)).
-        let mult = 1u64
-            << std::cmp::min(n as u64, self.svc.restart_steps.saturating_sub(1) as u64).min(20);
-        let candidate = base.saturating_mul(mult.try_into().unwrap_or(1));
-        let cap = self
-            .svc
-            .restart_max_delay_sec
-            .map(|d| d.as_std())
-            .unwrap_or(candidate);
-        std::cmp::min(candidate, cap)
     }
 
-    /// Apply `Restart=` policy after the supervised child exits.
-    pub async fn handle_exit(&self, status: ExitStatus) -> Option<ProcessOutcome> {
-        let outcome = classify_exit(status, &self.svc);
-        *self.last_outcome.lock().await = Some(outcome);
+    /// `StartLimitIntervalSec=` and `StartLimitBurst=`. Zero for either means
+    /// no limit.
+    fn start_limit(&self) -> (Duration, usize) {
+        let interval = self
+            .svc
+            .start_limit_interval_sec
+            .unwrap_or(ServiceUnit::DEFAULT_START_LIMIT_INTERVAL_SEC);
+        let burst = self
+            .svc
+            .start_limit_burst
+            .unwrap_or(ServiceUnit::DEFAULT_START_LIMIT_BURST);
+        (interval.as_std(), burst as usize)
+    }
 
-        if !self.svc.restart.should_restart(outcome) {
-            *self.state.lock().await = match outcome {
-                ProcessOutcome::ExitedSuccess => ActiveState::Inactive,
-                _ => ActiveState::Failed,
-            };
-            *self.sub.lock().await = "dead".into();
-            return Some(outcome);
+    /// When to start the service again after `end`, if at all.
+    pub async fn restart_delay(&self, end: End) -> Option<Duration> {
+        let status = match end {
+            End::Exited(status) => Some(status),
+            End::Vanished | End::NotStarted => None,
+        };
+        let listed = |list: &[_]| status.is_some_and(|s| is_listed(s, list));
+        let wanted = !listed(&self.svc.restart_prevent_exit_status)
+            && (listed(&self.svc.restart_force_exit_status)
+                || self.svc.restart.should_restart(end.outcome(&self.svc)));
+        if !wanted {
+            return None;
         }
-        let delay = self.next_restart_delay().await;
-        info!(unit = %self.unit, ?delay, "Restart= policy: scheduling restart");
-        sleep(delay).await;
-        *self.restarts.lock().await += 1;
-        Some(outcome)
+        // As in systemd, except that only automatic restarts are refused.
+        let (interval, burst) = self.start_limit();
+        let starts = self.starts.lock().await;
+        let recent = starts.iter().filter(|s| s.elapsed() < interval).count();
+        if burst > 0 && recent >= burst {
+            warn!(
+                unit = %self.unit, burst, ?interval,
+                "started too often (StartLimitBurst= within StartLimitIntervalSec=); \
+                 not restarting it"
+            );
+            return None;
+        }
+        Some(self.next_restart_delay(*self.restarts.lock().await))
+    }
+
+    /// `RestartSec=`, growing to `RestartMaxDelaySec=` over `RestartSteps=`
+    /// restarts if both are set.
+    fn next_restart_delay(&self, restarts: u32) -> Duration {
+        let base = self.svc.restart_sec.as_std();
+        let steps = self.svc.restart_steps;
+        match self.svc.restart_max_delay_sec {
+            Some(systeml_unit::SdDuration::Finite(max))
+                if steps > 0 && restarts > 0 && !base.is_zero() && base < max =>
+            {
+                if restarts >= steps {
+                    return max;
+                }
+                let growth = max.as_secs_f64() / base.as_secs_f64();
+                base.mul_f64(growth.powf(f64::from(restarts) / f64::from(steps)))
+            }
+            _ => base,
+        }
     }
 }
 
-/// Convert a wait-status into `ProcessOutcome` per `SuccessExitStatus=`.
+/// Whether an `*ExitStatus=` list names this wait-status.
+fn is_listed(status: ExitStatus, list: &[systeml_unit::ExitStatus]) -> bool {
+    list.iter().any(|entry| match entry {
+        systeml_unit::ExitStatus::Code(code) => status.code() == Some(i32::from(*code)),
+        systeml_unit::ExitStatus::Signal(name) => signal_name(status) == Some(name),
+    })
+}
+
+fn signal_name(status: ExitStatus) -> Option<&'static str> {
+    let signal = nix::sys::signal::Signal::try_from(status.signal()?).ok()?;
+    Some(signal.as_str())
+}
+
+/// Convert a wait-status into `ProcessOutcome` per `SuccessExitStatus=`. Like
+/// systemd, take a long-running service that ends by one of the usual requests
+/// to end as successful.
 pub fn classify_exit(status: ExitStatus, svc: &ServiceUnit) -> ProcessOutcome {
-    use std::os::unix::process::ExitStatusExt;
-    if let Some(code) = status.code() {
-        let in_success = code == 0
-            || svc.success_exit_status.iter().any(|s| match s {
-                systeml_unit::ExitStatus::Code(c) => *c == code as u8,
-                systeml_unit::ExitStatus::Signal(_) => false,
-            });
-        if in_success {
-            ProcessOutcome::ExitedSuccess
-        } else {
-            ProcessOutcome::ExitedNonZero
-        }
+    let asked_to_end = svc.service_type != ServiceType::Oneshot
+        && matches!(
+            signal_name(status),
+            Some("SIGHUP" | "SIGINT" | "SIGTERM" | "SIGPIPE")
+        );
+    if status.success() || asked_to_end || is_listed(status, &svc.success_exit_status) {
+        ProcessOutcome::ExitedSuccess
+    } else if status.core_dumped() {
+        ProcessOutcome::CoreDumped
     } else if status.signal().is_some() {
-        if status.core_dumped() {
-            ProcessOutcome::CoreDumped
-        } else {
-            ProcessOutcome::Signaled
-        }
+        ProcessOutcome::Signaled
     } else {
         ProcessOutcome::ExitedNonZero
     }
@@ -736,6 +797,47 @@ mod tests {
             return Some(common);
         }
         None
+    }
+
+    fn runner(definition: &str) -> Arc<ServiceRunner> {
+        let source = format!("[Service]\nExecStart=/bin/true\n{definition}");
+        let parsed =
+            systeml_unit::parse_unit_str(unit_name("policy.service"), &source, None).unwrap();
+        let systeml_unit::UnitTypeData::Service(svc) = parsed.unit.kind else {
+            panic!("not a service")
+        };
+        ServiceRunner::new(unit_name("policy.service"), svc)
+    }
+
+    #[tokio::test]
+    async fn restart_policy_by_exit() {
+        let code = |c: i32| End::Exited(ExitStatus::from_raw(c << 8));
+        let signal = |s: i32| End::Exited(ExitStatus::from_raw(s));
+        for (definition, end, restarted) in [
+            ("Restart=on-failure", code(0), false),
+            ("Restart=on-failure", code(1), true),
+            ("Restart=on-failure", signal(libc::SIGKILL), true),
+            ("Restart=on-failure", signal(libc::SIGTERM), false),
+            ("Restart=on-failure", End::NotStarted, true),
+            ("Restart=on-failure\nType=oneshot", signal(libc::SIGTERM), true),
+            ("Restart=on-failure\nSuccessExitStatus=1 SIGKILL", code(1), false),
+            ("Restart=on-failure\nSuccessExitStatus=1 SIGKILL", signal(libc::SIGKILL), false),
+            ("Restart=on-failure\nRestartPreventExitStatus=78", code(78), false),
+            ("Restart=no\nRestartForceExitStatus=75", code(75), true),
+            ("Restart=always", code(0), true),
+            ("Restart=no", signal(libc::SIGKILL), false),
+        ] {
+            let delay = runner(definition).restart_delay(end).await;
+            assert_eq!(delay.is_some(), restarted, "{definition:?} after {end:?}");
+        }
+    }
+
+    #[test]
+    fn restart_delay_grows_to_its_maximum() {
+        let r = runner("RestartSec=1\nRestartSteps=2\nRestartMaxDelaySec=16");
+        let delays: Vec<u64> = (0..4).map(|n| r.next_restart_delay(n).as_secs()).collect();
+        assert_eq!(delays, [1, 4, 16, 16]);
+        assert_eq!(runner("RestartSec=1").next_restart_delay(9).as_secs(), 1);
     }
 
     #[tokio::test]
