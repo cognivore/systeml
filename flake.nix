@@ -47,7 +47,7 @@
             pkg-config
             cargo-nextest
             cargo-watch
-            nixfmt-rfc-style
+            nixfmt
           ]);
           nativeBuildInputs = with pkgs; [ pkg-config ];
         };
@@ -62,7 +62,7 @@
           module = self.homeManagerModules.default;
         };
 
-        formatter = pkgs.nixfmt-rfc-style;
+        formatter = pkgs.nixfmt;
       }
     )
     // {
