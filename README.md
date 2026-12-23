@@ -222,6 +222,11 @@ provided home-manager module:
    `start`/`stop`/`restart`/`reload` per unit based on
    `Unit.X-SwitchMethod`.
 
+macOS charges what a service does to SystemL, so grant permissions such
+as Full Disk Access to `~/.local/state/systeml/bin/systeml`. Set
+`systeml.signingIdentity` to a certificate from `security find-identity
+-v -p codesigning`, or macOS forgets them at every update of SystemL.
+
 Inert on Linux — every Darwin-conditional config is wrapped in
 `lib.mkIf isDarwin`. The upstream home-manager systemd path keeps
 working unchanged on real Linux.

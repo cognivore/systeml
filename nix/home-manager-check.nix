@@ -44,7 +44,17 @@ let
         }
       ];
     };
+
+  activation = home: home.config.home.activation.reloadSystemd.data;
+  signed = activation (evaluate {
+    systeml.signingIdentity = "An Identity";
+  });
 in
+assert lib.assertMsg (
+  pkgs.stdenv.hostPlatform.isDarwin
+  ->
+    lib.hasInfix "--sign 'An Identity'" signed && !lib.hasInfix "codesign" (activation (evaluate { }))
+) "the binary is not signed exactly when an identity is set";
 assert lib.assertMsg (builds (withRequirement true)) "a valid configuration does not build";
 assert lib.assertMsg (
   !builds (withRequirement false)

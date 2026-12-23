@@ -73,6 +73,40 @@ let
     }
   );
 
+  installUnsigned = ''
+    if ! cmp -s ${cfg.package}/bin/systeml ${lib.escapeShellArg stableSystemlBin}; then
+      verboseEcho "Refreshing stable systeml binary at ${stableSystemlBin}"
+      run install -Dm755 -T ${cfg.package}/bin/systeml ${lib.escapeShellArg stableSystemlBin}
+      run rm -f ${lib.escapeShellArg signedFrom}
+      systemlBinChanged=1
+    fi
+  '';
+
+  # A signed copy never equals the store's, so a note says what it was made
+  # from. It is signed before it replaces the installed one.
+  signedFrom = "${stableSystemlDir}/.signed-from";
+  installSigned = ''
+    systemlSource=${lib.escapeShellArg "${cfg.package} ${cfg.signingIdentity}"}
+    if [[ ! -e ${lib.escapeShellArg stableSystemlBin} || "$(cat ${lib.escapeShellArg signedFrom} 2>/dev/null)" != "$systemlSource" ]]; then
+      verboseEcho "Signing a new systeml binary for ${stableSystemlBin}"
+      systemlStaged=${lib.escapeShellArg "${stableSystemlBin}.new"}
+      run install -Dm755 -T ${cfg.package}/bin/systeml "$systemlStaged"
+      if run /usr/bin/codesign --force --identifier ${plistLabel} \
+          --sign ${lib.escapeShellArg cfg.signingIdentity} "$systemlStaged"; then
+        run mv -f "$systemlStaged" ${lib.escapeShellArg stableSystemlBin}
+        [[ -v DRY_RUN ]] || printf '%s\n' "$systemlSource" > ${lib.escapeShellArg signedFrom}
+        systemlBinChanged=1
+      elif [[ -e ${lib.escapeShellArg stableSystemlBin} ]]; then
+        run rm -f "$systemlStaged"
+        warnEcho "systeml: signing failed (above), so the installed version stays. Unlock the login keychain and switch again."
+      else
+        run mv -f "$systemlStaged" ${lib.escapeShellArg stableSystemlBin}
+        systemlBinChanged=1
+        warnEcho "systeml: signing failed (above), so it was installed unsigned. Unlock the login keychain and switch again."
+      fi
+    fi
+  '';
+
   # The sd-switch replacement that targets `systemlctl`.
   sdSwitchShim = pkgs.callPackage ./sd-switch-shim.nix { systeml = cfg.package; };
 
@@ -122,6 +156,24 @@ in
       '';
     };
 
+    signingIdentity = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "Apple Development: you@example.com (TEAMID)";
+      description = ''
+        Code-signing identity for the installed `systeml` binary: a name or
+        SHA-1 hash that `security find-identity -v -p codesigning` lists.
+
+        macOS charges what a service does to SystemL, so permissions such as
+        Full Disk Access and Bluetooth are granted to `systeml`. Without an
+        identity macOS knows the binary by its hash alone, and every update
+        loses them. With one, a permission granted once stays.
+
+        If signing fails, say because the keychain is locked, the activation
+        warns and keeps the installed binary.
+      '';
+    };
+
     logLevel = mkOption {
       type = types.str;
       default = "info";
@@ -156,17 +208,18 @@ in
   # untouched — that is the contract the README promises.
   config = mkIf (isDarwin && cfg.enable) {
     # The daemon itself, plus the CLI, on the user's PATH.
-    home.packages =
-      [ cfg.package ]
-      # Optional `systemctl` symlink. Lives in its own tiny derivation
-      # so it can be added/removed independently of cfg.package without
-      # forcing a rebuild of the systeml binaries themselves.
-      ++ lib.optional cfg.systemctlAlias (
-        pkgs.runCommand "systemctl-alias-for-systemlctl" { } ''
-          mkdir -p $out/bin
-          ln -s ${cfg.package}/bin/systemlctl $out/bin/systemctl
-        ''
-      );
+    home.packages = [
+      cfg.package
+    ]
+    # Optional `systemctl` symlink. Lives in its own tiny derivation
+    # so it can be added/removed independently of cfg.package without
+    # forcing a rebuild of the systeml binaries themselves.
+    ++ lib.optional cfg.systemctlAlias (
+      pkgs.runCommand "systemctl-alias-for-systemlctl" { } ''
+        mkdir -p $out/bin
+        ln -s ${cfg.package}/bin/systemlctl $out/bin/systemctl
+      ''
+    );
 
     # Force-enable upstream's systemd.user knob. By default it is gated on
     # `pkgs.stdenv.isLinux`, which means every option underneath it would
@@ -207,13 +260,8 @@ in
         #     old binary's text mapping until the process exits, so a
         #     plain file-replacement doesn't take effect by itself.
         run mkdir -p ${lib.escapeShellArg stableSystemlDir}
-        if ! cmp -s ${cfg.package}/bin/systeml ${lib.escapeShellArg stableSystemlBin}; then
-          verboseEcho "Refreshing stable systeml binary at ${stableSystemlBin}"
-          run install -Dm755 -T ${cfg.package}/bin/systeml ${lib.escapeShellArg stableSystemlBin}
-          systemlBinChanged=1
-        else
-          systemlBinChanged=0
-        fi
+        systemlBinChanged=0
+        ${if cfg.signingIdentity == null then installUnsigned else installSigned}
 
         # 2. Ensure ~/Library/Logs and ~/Library/LaunchAgents exist.
         run mkdir -p ${lib.escapeShellArg logDir}
