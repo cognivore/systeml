@@ -689,7 +689,9 @@ impl Manager {
         if !runner.is_current(cycle) {
             return;
         }
-        *runner.main_pid.lock().await = None;
+        if let Some(pid) = runner.main_pid.lock().await.take() {
+            runner.kill_leftovers(pid);
+        }
         // The policy is that of the present definition; a unit whose file is
         // gone has none.
         let loaded = self.unit_status(&name).load == LoadState::Loaded;

@@ -554,29 +554,37 @@ impl ServiceRunner {
                 Some(name) => parse_signal_strict(name)?,
                 None => nix::sys::signal::Signal::SIGTERM,
             };
-            let kill_target = match self.svc.kill_mode {
-                KillMode::Process => Target::Pid(pid),
-                KillMode::ControlGroup | KillMode::Mixed => Target::ProcessGroup(pid),
+            let first = match self.svc.kill_mode {
+                KillMode::Process | KillMode::Mixed => Target::Pid(pid),
+                KillMode::ControlGroup => Target::ProcessGroup(pid),
                 KillMode::None => Target::None,
             };
-            kill_target.send(signal);
+            first.send(signal);
             let timeout = self
                 .svc
                 .timeout_stop_sec
-                .map(|d| d.as_std())
-                .unwrap_or(Duration::from_secs(90));
-            // Wait for the child to exit; if it has already, ok.
-            let mut g = self.child.lock().await;
-            let exited = if let Some(child) = g.as_mut() {
-                tokio::time::timeout(timeout, child.wait()).await.is_ok()
-            } else {
-                // We never had a Child handle (forking) — poll via kill(0).
-                wait_pid_gone(pid, timeout).await
+                .unwrap_or(ServiceUnit::DEFAULT_TIMEOUT_STOP_SEC)
+                .as_std();
+            let child = self.child.lock().await.take();
+            let ended = async {
+                match child {
+                    Some(mut child) => {
+                        let _ = child.wait().await;
+                    }
+                    // The supervisor awaits it, or it is no child of ours.
+                    None => gone(Target::Pid(pid)).await,
+                }
+                if self.svc.kill_mode == KillMode::ControlGroup {
+                    gone(first).await;
+                }
             };
-            if !exited && self.svc.send_sigkill {
-                kill_target.send(nix::sys::signal::Signal::SIGKILL);
-                if let Some(child) = g.as_mut() {
-                    let _ = child.wait().await;
+            let in_time = tokio::time::timeout(timeout, ended).await.is_ok();
+            if self.svc.send_sigkill {
+                if !in_time {
+                    first.send(nix::sys::signal::Signal::SIGKILL);
+                }
+                if self.svc.kill_mode == KillMode::Mixed {
+                    Target::ProcessGroup(pid).send(nix::sys::signal::Signal::SIGKILL);
                 }
             }
         }
@@ -590,6 +598,16 @@ impl ServiceRunner {
         *self.main_pid.lock().await = None;
         *self.child.lock().await = None;
         Ok(())
+    }
+
+    /// End what the main process left behind in its process group when it ended
+    /// by itself, so that nothing stands in the way of the next start.
+    pub fn kill_leftovers(&self, pid: i32) {
+        if self.svc.send_sigkill
+            && matches!(self.svc.kill_mode, KillMode::ControlGroup | KillMode::Mixed)
+        {
+            Target::ProcessGroup(pid).send(nix::sys::signal::Signal::SIGKILL);
+        }
     }
 
     /// `ExecReload` runner (synchronous).
@@ -716,15 +734,21 @@ enum Target {
 }
 
 impl Target {
+    /// Signal it. That there is nothing to signal (any more) is no failure.
     fn send(self, signal: nix::sys::signal::Signal) {
+        let _ = self.kill(Some(signal));
+    }
+
+    fn exists(self) -> bool {
+        !matches!(self, Self::None) && self.kill(None).is_ok()
+    }
+
+    fn kill(self, signal: Option<nix::sys::signal::Signal>) -> nix::Result<()> {
         match self {
-            Target::None => {}
-            Target::Pid(p) => {
-                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), signal);
-            }
-            Target::ProcessGroup(p) => {
-                // killpg semantics: send to whole process group.
-                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(p), signal);
+            Self::None => Ok(()),
+            Self::Pid(p) => nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), signal),
+            Self::ProcessGroup(p) => {
+                nix::sys::signal::killpg(nix::unistd::Pid::from_raw(p), signal)
             }
         }
     }
@@ -749,17 +773,10 @@ fn parse_signal_strict(name: &str) -> Result<nix::sys::signal::Signal> {
     })
 }
 
-async fn wait_pid_gone(pid: i32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-            Ok(()) => {}
-            Err(_) => return true,
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(100)).await;
+/// Wait until nothing is left to signal.
+async fn gone(target: Target) {
+    while target.exists() {
+        sleep(Duration::from_millis(50)).await;
     }
 }
 

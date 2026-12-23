@@ -416,3 +416,44 @@ async fn an_automatic_restart_uses_the_reloaded_definition() {
     kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
     s.pid("new.pids", 1).await;
 }
+
+/// A main process with a child in its process group. Each notes its pid, and
+/// that it was asked to end; the main process takes a moment to do so.
+const FAMILY: &str = r#"
+(trap 'echo child >> @/asked; exit' TERM; sh -c 'echo $PPID' >> @/child.pids
+ while :; do sleep 0.05; done) &
+trap 'echo main >> @/asked; sleep 0.3; exit 0' TERM
+echo $$ >> @/main.pids; while :; do sleep 0.05; done"#;
+
+#[tokio::test]
+async fn kill_mode_decides_who_is_asked_to_end() {
+    for (mode, asked) in [
+        ("mixed", vec!["main"]),
+        ("control-group", vec!["child", "main"]),
+    ] {
+        let unit = format!("[Service]\nExecStart=@/main\nKillMode={mode}\n");
+        let s = Systeml::start(&[("main.service", &unit)]).await;
+        s.script("main", FAMILY);
+        s.job("StartUnit", "main.service").await;
+        let (main, child) = (s.pid("main.pids", 1).await, s.pid("child.pids", 1).await);
+        s.job("StopUnit", "main.service").await;
+        gone(main).await;
+        gone(child).await;
+        let mut lines = s.lines_now("asked");
+        lines.sort();
+        assert_eq!(lines, asked, "KillMode={mode}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_of_a_killed_service_is_left_when_it_restarts() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=on-failure\nKillMode=mixed\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", FAMILY);
+    s.job("StartUnit", "main.service").await;
+    let (main, child) = (s.pid("main.pids", 1).await, s.pid("child.pids", 1).await);
+    s.wait_state("main.service", "active/running").await;
+    kill(Pid::from_raw(main), Signal::SIGKILL).unwrap();
+    s.pid("main.pids", 2).await;
+    gone(child).await;
+}
