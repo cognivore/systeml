@@ -525,3 +525,21 @@ async fn a_new_daemon_takes_over_running_services() {
     s.ready().await;
     s.pid("main.pids", 3).await;
 }
+
+#[tokio::test]
+async fn a_taken_over_service_is_restarted_after_a_crash_only() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=on-failure\nRestartSec=100ms\n";
+    let mut s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    let crashed = s.pid("main.pids", 1).await;
+    s.replace_daemon(Signal::SIGKILL).await;
+    kill(Pid::from_raw(crashed), Signal::SIGKILL).unwrap();
+    let asked_to_end = s.pid("main.pids", 2).await;
+    s.wait_state("main.service", "active/running").await;
+
+    s.replace_daemon(Signal::SIGKILL).await;
+    kill(Pid::from_raw(asked_to_end), Signal::SIGTERM).unwrap();
+    s.wait_state("main.service", "inactive/dead").await;
+    s.stays_at("main.pids", 2).await;
+}

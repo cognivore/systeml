@@ -95,11 +95,9 @@ Linux: directly fork/exec child services, hold their fds, watch their
 exit, restart per `Restart=` policy.
 
 Services outlive the daemon: when it crashes or is replaced by a new
-version, the next one takes over what still runs. Two things are lost
-then. How such a process ends cannot be known, so `Restart=on-failure`
-does not apply to it until its next start, and output that went to the
-journal has no reader any more. A running `Type=oneshot` is not taken
-over.
+version, the next one takes over what still runs and restarts it as
+usual. Output that went to the journal then has no reader any more, and a
+running `Type=oneshot` is not taken over.
 
 We do **not** translate each unit into its own `.plist`. That's what
 [wayfinder]'s launchd adapter does, and it caps out at a small subset

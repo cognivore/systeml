@@ -86,8 +86,8 @@ pub enum End {
     /// It exited or was killed.
     Exited(ExitStatus),
     /// It is gone, but it was no child of ours (a `Type=forking` daemon, or a
-    /// service taken over from an earlier daemon), so nobody can tell how it
-    /// ended. That counts as success.
+    /// service taken over from an earlier daemon), and the system did not say
+    /// how it ended. That counts as success.
     Vanished,
     /// The start failed.
     NotStarted,
