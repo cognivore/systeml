@@ -4,12 +4,9 @@
   pkg-config,
 }:
 
-# Builds both `systeml` (daemon) and `systemlctl` (CLI) from the workspace.
+# Builds `systeml` (daemon), `systemlctl` (CLI) and `journalctl` from the workspace.
 #
-# Sibling agents own the Rust crates under `crates/`. This derivation only
-# wires the workspace into Nix. The Cargo.lock at the repo root is generated
-# by `cargo` on first build; if it is missing we still let the build go
-# through (the user will see a cargo error rather than an opaque eval error).
+# This derivation only wires the workspace into Nix.
 rustPlatform.buildRustPackage rec {
   pname = "systeml";
   version = "0.1.0";
@@ -64,7 +61,7 @@ rustPlatform.buildRustPackage rec {
 
   meta = with lib; {
     description = "User-mode systemd-compatible service manager for macOS";
-    homepage = "https://github.com/memorici-de/systeml";
+    homepage = "https://github.com/cognivore/systeml";
     license = licenses.mit;
     platforms = platforms.darwin ++ platforms.linux;
     mainProgram = "systeml";
