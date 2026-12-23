@@ -363,5 +363,9 @@ Problem/Solution body, never amend (always create a new commit).
 Linux-kernel-only directives are **parsed, warned, ignored** — never
 erroring; they round-trip in `cat`/`show` output for fidelity.
 
+## License
+
+[MIT](LICENSE).
+
 [home-manager]: https://github.com/nix-community/home-manager
 [wayfinder]: https://github.com/cognivore/grim-monolith/tree/main/crates/wayfinder
