@@ -580,6 +580,20 @@ impl Manager {
             unit: name.clone(),
             kind: JobType::Start,
         });
+        // As in systemd, starting a unit that is up or on its way up is done
+        // already. Starting it again would run a second copy that nothing
+        // tracks.
+        if matches!(
+            self.unit_status(&name).active,
+            ActiveState::Active | ActiveState::Activating | ActiveState::Reloading
+        ) {
+            let _ = self.events.send(UnitEvent::JobRemoved {
+                id,
+                unit: name,
+                outcome: JobOutcome::Done,
+            });
+            return Ok(id);
+        }
         if name.kind == UnitKind::Service {
             self.spawn_service_start(name, mode, id)?;
             return Ok(id);
@@ -617,6 +631,12 @@ impl Manager {
         let events = self.events.clone();
         tokio::spawn(async move {
             let outcome_result = runner.start().await;
+            if let Err(e) = &outcome_result {
+                warn!(unit = %name, error = format!("{e:#}"), "start failed");
+            }
+            if *runner.state.lock().await == ActiveState::Activating {
+                runner.abandon_start().await;
+            }
             let active = *runner.state.lock().await;
             let sub = runner.sub.lock().await.clone();
             if let Some(arc) = weak.upgrade() {

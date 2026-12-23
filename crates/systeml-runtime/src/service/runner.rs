@@ -224,6 +224,20 @@ impl ServiceRunner {
         })
     }
 
+    /// End a start that got stuck halfway: the program could not be run, or
+    /// it did not report readiness in time. Nothing of it may stay behind,
+    /// since the unit can be started again.
+    pub async fn abandon_start(&self) {
+        if let Some(pid) = self.main_pid.lock().await.take() {
+            Target::ProcessGroup(pid).send(nix::sys::signal::Signal::SIGKILL);
+        }
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.wait().await;
+        }
+        *self.state.lock().await = ActiveState::Failed;
+        *self.sub.lock().await = "failed".into();
+    }
+
     async fn start_simple(
         &self,
         cmd: &ExecCommand,

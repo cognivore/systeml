@@ -2,7 +2,7 @@
 //!
 //! Every test runs the `systeml` binary on temporary directories of its own
 //! and drives it over its bus socket. Services report through files, and the
-//! tests wait for conditions rather than for a fixed time.
+//! tests wait for conditions; only `stays_at` waits for a fixed time.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -161,6 +161,14 @@ impl Systeml {
         text.lines().map(str::to_owned).collect()
     }
 
+    /// `name` has `n` lines and gets no more. The one place where a test has to
+    /// let time pass: that nothing happens shows only over a while.
+    async fn stays_at(&self, name: &str, n: usize) {
+        self.lines(name, n).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(self.lines_now(name).len(), n, "log:\n{}", self.log());
+    }
+
     /// The `nth` (from 1) pid noted in `name`.
     async fn pid(&self, name: &str, nth: usize) -> i32 {
         self.lines(name, nth).await[nth - 1].parse().unwrap()
@@ -234,4 +242,35 @@ async fn a_service_that_ignores_sigterm_is_killed_after_the_timeout() {
     s.job("StopUnit", "main.service").await;
     s.wait_state("main.service", "inactive/dead").await;
     gone(pid).await;
+}
+
+#[tokio::test]
+async fn starting_an_active_service_changes_nothing() {
+    let s = Systeml::start(&[("main.service", "[Service]\nExecStart=@/main\n")]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    s.pid("main.pids", 1).await;
+    s.wait_state("main.service", "active/running").await;
+    s.job("StartUnit", "main.service").await;
+    s.stays_at("main.pids", 1).await;
+}
+
+#[tokio::test]
+async fn a_service_that_could_not_start_can_be_started_again() {
+    let s = Systeml::start(&[("main.service", "[Service]\nExecStart=@/main\n")]).await;
+    s.job("StartUnit", "main.service").await;
+    s.wait_state("main.service", "failed/failed").await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    s.wait_state("main.service", "active/running").await;
+}
+
+#[tokio::test]
+async fn a_service_that_never_reports_ready_is_ended() {
+    let unit = "[Service]\nType=notify\nExecStart=@/main\nTimeoutStartSec=300ms\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    s.wait_state("main.service", "failed/failed").await;
+    gone(s.pid("main.pids", 1).await).await;
 }
