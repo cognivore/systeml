@@ -17,6 +17,20 @@ use systeml_unit::service::{ServiceUnit, StandardStream};
 use tokio::process::Command;
 use tracing::{debug, warn};
 
+/// What a service gets from the daemon's own environment without asking, after
+/// systemd.exec(5), "Environment Variables Set or Propagated by the Service
+/// Manager". macOS adds `TMPDIR`.
+const INHERITED: [&str; 8] = [
+    "HOME",
+    "LANG",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TMPDIR",
+    "USER",
+    "XDG_RUNTIME_DIR",
+];
+
 /// Resolve every relevant environment knob (`Environment=`,
 /// `EnvironmentFile=`, then `${VAR}` substitution and `PassEnvironment=`).
 ///
@@ -25,10 +39,11 @@ use tracing::{debug, warn};
 pub fn resolve_environment(svc: &ServiceUnit) -> Result<BTreeMap<String, String>> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
 
-    // PassEnvironment first (inherit only the named vars from our parent env).
-    for k in &svc.pass_environment {
+    // INHERITED and PassEnvironment first (only the named vars of our own env).
+    let passed = svc.pass_environment.iter().map(String::as_str);
+    for k in INHERITED.into_iter().chain(passed) {
         if let Some(v) = std::env::var_os(k).and_then(|v| v.into_string().ok()) {
-            env.insert(k.clone(), v);
+            env.insert(k.to_owned(), v);
         }
     }
 

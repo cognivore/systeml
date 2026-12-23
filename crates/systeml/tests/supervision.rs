@@ -260,6 +260,20 @@ async fn a_service_that_ignores_sigterm_is_killed_after_the_timeout() {
 }
 
 #[tokio::test]
+async fn services_know_whose_they_are() {
+    let unit = "[Service]\nExecStart=@/main\nEnvironment=PATH=/custom:/bin SHELL=/bin/zsh\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", "/usr/bin/env > @/env.tmp; mv @/env.tmp @/env");
+    s.job("StartUnit", "main.service").await;
+    let env = s.lines("env", 1).await;
+    for wanted in ["HOME=@/home", "XDG_RUNTIME_DIR=@/run", "PATH=/custom:/bin", "SHELL=/bin/zsh"] {
+        assert!(env.contains(&s.expand(wanted)), "no {wanted} in {env:?}");
+    }
+    // The rest of the daemon's own environment is not theirs.
+    assert!(!env.iter().any(|v| v.starts_with("XDG_STATE_HOME=")), "{env:?}");
+}
+
+#[tokio::test]
 async fn directives_without_effect_are_reported_once() {
     let unit = "[Service]\nExecStart=/bin/sleep 9\nOOMPolicy=continue\n";
     let s = Systeml::start(&[("main.service", unit)]).await;
