@@ -236,6 +236,10 @@ pub fn open_stream_stdio(stream: &StandardStream, unit_name: &str, which: &str) 
     }
 }
 
+/// Size a journal file may reach. It is then set aside as `<file>.1` in place
+/// of the one before, so a stream takes up at most twice as much.
+const MAX_JOURNAL: u64 = 64 * 1024 * 1024;
+
 /// Longest line kept in one piece, as in journald (`LineMax=`).
 const MAX_LINE: u64 = 48 * 1024;
 
@@ -247,7 +251,7 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        if let Err(error) = copy_to_journal(reader, &path).await {
+        if let Err(error) = copy_to_journal(reader, &path, MAX_JOURNAL).await {
             warn!(%error, ?path, unit = %unit_name, which, "reading the output of a service failed");
         }
     });
@@ -256,7 +260,7 @@ where
 /// Append every line of `reader` to the file at `path`, after the time in
 /// RFC 3339. Reads to the end whatever the lines contain and whether or not they
 /// can be written: a service whose output nobody reads any more gets SIGPIPE.
-async fn copy_to_journal<R>(reader: R, path: &Path) -> std::io::Result<()>
+async fn copy_to_journal<R>(reader: R, path: &Path, max: u64) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -266,7 +270,11 @@ where
 
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
-    let mut file = None;
+    let mut journal = Journal {
+        path,
+        max,
+        file: None,
+    };
     let mut writable = true;
     loop {
         line.clear();
@@ -279,7 +287,7 @@ where
         let ts = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| String::from("?"));
-        let written = append(&mut file, path, format!("{ts} {text}\n").as_bytes()).await;
+        let written = journal.append(format!("{ts} {text}\n").as_bytes()).await;
         if let (Err(error), true) = (&written, writable) {
             warn!(%error, ?path, "journal: lines are lost until the file can be written");
         }
@@ -287,31 +295,58 @@ where
     }
 }
 
-/// Append to the journal file, opening it first if need be.
-async fn append(
-    file: &mut Option<tokio::fs::File>,
-    path: &Path,
-    entry: &[u8],
-) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
+struct Journal<'a> {
+    path: &'a Path,
+    max: u64,
+    /// The open file and its size.
+    file: Option<(tokio::fs::File, u64)>,
+}
 
-    let mut open = match file.take() {
-        Some(open) => open,
-        None => {
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await?
+impl Journal<'_> {
+    /// Append to the file, opening it first if need be. After a failure the
+    /// next entry opens it anew.
+    async fn append(&mut self, entry: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut file, mut size) = match self.file.take() {
+            Some(open) => open,
+            None => self.open().await?,
+        };
+        if size > 0 && size + entry.len() as u64 > self.max {
+            self.set_aside(&file).await?;
+            (file, size) = self.open().await?;
         }
-    };
-    open.write_all(entry).await?;
-    open.flush().await?;
-    *file = Some(open); // Only after a success, so a failure opens it anew.
-    Ok(())
+        file.write_all(entry).await?;
+        file.flush().await?;
+        self.file = Some((file, size + entry.len() as u64));
+        Ok(())
+    }
+
+    async fn open(&self) -> std::io::Result<(tokio::fs::File, u64)> {
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path)
+            .await?;
+        let size = file.metadata().await?.len();
+        Ok((file, size))
+    }
+
+    /// Rename the full file, unless another writer of this stream already has.
+    async fn set_aside(&self, full: &tokio::fs::File) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let current = tokio::fs::metadata(self.path).await?;
+        if current.ino() == full.metadata().await?.ino() {
+            let mut aside = self.path.as_os_str().to_owned();
+            aside.push(".1");
+            tokio::fs::rename(self.path, aside).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Wire up timestamping logger tasks for any stream the unit configured
@@ -524,17 +559,36 @@ mod tests {
         let path = dir.path().join("journal/x.out.log");
         let long = "x".repeat(MAX_LINE as usize + 1);
         let output = [b"one\r\nnot \xff UTF-8\n\n".as_slice(), long.as_bytes()].concat();
-        copy_to_journal(output.as_slice(), &path).await.unwrap();
+        copy_to_journal(output.as_slice(), &path, MAX_JOURNAL)
+            .await
+           .unwrap();
         let lines = messages(&path);
         assert_eq!(lines[..3], ["one", "not \u{fffd} UTF-8", ""]);
         assert_eq!((lines[3].len(), lines[4].len()), (MAX_LINE as usize, 1));
     }
 
     #[tokio::test]
+    async fn a_journal_file_that_is_full_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, aside) = (dir.path().join("x.out.log"), dir.path().join("x.out.log.1"));
+        let output: String = (0..200).map(|n| format!("line {n}\n")).collect();
+        copy_to_journal(output.as_bytes(), &path, 1000).await.unwrap();
+        for file in [&path, &aside] {
+            assert!(std::fs::metadata(file).unwrap().len() <= 1000);
+        }
+        let kept = [messages(&aside), messages(&path)].concat();
+        let last: Vec<_> = output.lines().skip(200 - kept.len()).collect();
+        assert_eq!(kept, last);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
     async fn output_is_read_even_if_the_journal_cannot_be_written() {
         let dir = tempfile::tempdir().unwrap();
         let mut output = b"one\ntwo\n".as_slice();
-        copy_to_journal(&mut output, dir.path()).await.unwrap();
+        copy_to_journal(&mut output, dir.path(), MAX_JOURNAL)
+            .await
+           .unwrap();
         assert!(output.is_empty());
     }
 }

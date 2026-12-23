@@ -10,6 +10,8 @@
 //!   $XDG_STATE_HOME/systeml/journal/<unit>.err.log
 //! ```
 //!
+//! The runtime sets a full file aside as `<file>.1`, replacing the one before.
+//!
 //! Each line written by the runtime is prefixed with an RFC3339 wall-
 //! clock timestamp captured at line-flush time (see
 //! `systeml_runtime::exec::setup_journal_loggers`). We parse the prefix
@@ -31,9 +33,10 @@
 //! message. They become a no-op rather than an error so existing scripts
 //! don't break.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -314,9 +317,66 @@ struct Stream {
     unit: String,
     /// `"out"` or `"err"`.
     kind: &'static str,
-    file: File,
-    /// Last byte position we've consumed in this file. Used by follow().
-    pos: u64,
+    path: PathBuf,
+}
+
+impl Stream {
+    /// Print what is there: the file that was set aside, if any, and then the
+    /// present one; only the last `n` lines if given. Returns the present file,
+    /// read to its end.
+    fn print(&self, n: Option<usize>, fmt: Format) -> Result<BufReader<File>> {
+        let mut last = VecDeque::new();
+        let mut each = |line: String| match n {
+            None => emit(&self.unit, self.kind, &line, fmt),
+            Some(n) => {
+                last.push_back(line);
+                if last.len() > n {
+                    last.pop_front();
+                }
+            }
+        };
+        let mut aside = self.path.clone().into_os_string();
+        aside.push(".1");
+        match File::open(&aside) {
+            Ok(file) => each_line(&mut BufReader::new(file), &mut each)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("open {}", aside.display())),
+        }
+        let mut present = self.open()?;
+        each_line(&mut present, &mut each)
+            .with_context(|| format!("read {}", self.path.display()))?;
+        for line in last {
+            emit(&self.unit, self.kind, &line, fmt);
+        }
+        Ok(present)
+    }
+
+    fn open(&self) -> Result<BufReader<File>> {
+        let file =
+            File::open(&self.path).with_context(|| format!("open {}", self.path.display()))?;
+        Ok(BufReader::new(file))
+    }
+
+    /// Whether `file` is no longer the one that is written to.
+    fn was_set_aside(&self, file: &File) -> Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(present) => Ok(present.ino() != file.metadata()?.ino()),
+            // Between the renaming and the first entry of the new file.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("look at {}", self.path.display())),
+        }
+    }
+}
+
+/// Hand on every line up to the end of the file, replacing what is not UTF-8.
+fn each_line(reader: &mut impl BufRead, mut each: impl FnMut(String)) -> Result<()> {
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        let text = String::from_utf8_lossy(&line);
+        each(text.trim_end_matches('\n').trim_end_matches('\r').to_owned());
+        line.clear();
+    }
+    Ok(())
 }
 
 fn open_streams(dir: &Path, units: &[String]) -> Result<Vec<Stream>> {
@@ -327,12 +387,10 @@ fn open_streams(dir: &Path, units: &[String]) -> Result<Vec<Stream>> {
             if !p.exists() {
                 continue;
             }
-            let file = File::open(&p).with_context(|| format!("open {}", p.display()))?;
             out.push(Stream {
                 unit: unit.clone(),
                 kind,
-                file,
-                pos: 0,
+                path: p,
             });
         }
     }
@@ -343,22 +401,10 @@ fn open_streams(dir: &Path, units: &[String]) -> Result<Vec<Stream>> {
 // Static replay (no -f)
 // ---------------------------------------------------------------------
 
-/// Read every stream end-to-end (or just the tail of `n` lines per stream
-/// if `n` was given) and print.
+/// Print every stream end-to-end, or just the last `n` lines of each.
 fn replay(streams: Vec<Stream>, n: Option<usize>, fmt: Format) -> Result<()> {
-    for mut s in streams {
-        let mut buf = String::new();
-        s.file.read_to_string(&mut buf).with_context(|| {
-            format!("read {} {} log", s.unit, s.kind)
-        })?;
-        let lines: Vec<&str> = buf.lines().collect();
-        let slice: &[&str] = match n {
-            Some(k) if k < lines.len() => &lines[lines.len() - k..],
-            _ => &lines,
-        };
-        for line in slice {
-            emit(&s.unit, s.kind, line, fmt);
-        }
+    for s in streams {
+        s.print(n, fmt)?;
     }
     Ok(())
 }
@@ -369,64 +415,29 @@ fn replay(streams: Vec<Stream>, n: Option<usize>, fmt: Format) -> Result<()> {
 
 /// Print the tail (`n` lines per stream) once, then poll the streams
 /// every 250ms for new content. Loops forever; user kills with Ctrl-C.
-fn follow(mut streams: Vec<Stream>, n: Option<usize>, fmt: Format) -> Result<()> {
-    // Initial tail.
-    for s in streams.iter_mut() {
-        let len = s.file.metadata()?.len();
-        match n {
-            None => {
-                s.pos = len;
+fn follow(streams: Vec<Stream>, n: Option<usize>, fmt: Format) -> Result<()> {
+    let mut open = Vec::new();
+    for s in streams {
+        let file = match n {
+            Some(n) if n > 0 => s.print(Some(n), fmt)?,
+            _ => {
+                let mut file = s.open()?;
+                file.seek(SeekFrom::End(0))?;
+                file
             }
-            Some(0) => {
-                s.pos = len;
-            }
-            Some(k) => {
-                // Read the whole file, take the last k lines, advance pos
-                // to current EOF so the follow loop only emits new content.
-                let mut buf = String::new();
-                s.file.seek(SeekFrom::Start(0))?;
-                s.file.read_to_string(&mut buf)?;
-                let lines: Vec<&str> = buf.lines().collect();
-                let take = lines.len().saturating_sub(k);
-                for line in &lines[take..] {
-                    emit(&s.unit, s.kind, line, fmt);
-                }
-                s.pos = len;
-            }
-        }
+        };
+        open.push((s, file));
     }
-    // Poll loop.
     loop {
-        let mut emitted_any = false;
-        for s in streams.iter_mut() {
-            let len = match s.file.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-            if len < s.pos {
-                // Truncated (log rotation, etc.) — restart from 0.
-                s.pos = 0;
+        for (s, file) in &mut open {
+            // Asked before reading: once it is set aside, nothing is added.
+            let set_aside = s.was_set_aside(file.get_ref())?;
+            each_line(file, |line| emit(&s.unit, s.kind, &line, fmt))?;
+            if set_aside {
+                *file = s.open()?;
+                each_line(file, |line| emit(&s.unit, s.kind, &line, fmt))?;
             }
-            if len <= s.pos {
-                continue;
-            }
-            s.file.seek(SeekFrom::Start(s.pos))?;
-            let mut reader = BufReader::new(&mut s.file);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
-                if n == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
-                emit(&s.unit, s.kind, trimmed, fmt);
-                emitted_any = true;
-            }
-            s.pos = len;
         }
-        if !emitted_any {
-            thread::sleep(Duration::from_millis(250));
-        }
+        thread::sleep(Duration::from_millis(250));
     }
 }
