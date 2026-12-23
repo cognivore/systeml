@@ -159,8 +159,7 @@ fn init_tracing(filter: &str) {
 /// create a per-uid fallback under `$TMPDIR` (macOS has no XDG runtime dir
 /// by convention). Sets the env var so child crates see it.
 fn ensure_runtime_dir() -> Result<PathBuf> {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let rt = PathBuf::from(rt);
+    if let Some(rt) = systeml_unit::search::runtime_dir() {
         std::fs::create_dir_all(&rt).with_context(|| format!("create {}", rt.display()))?;
         return Ok(rt);
     }

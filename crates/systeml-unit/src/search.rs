@@ -57,11 +57,13 @@ pub fn xdg_config_home() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config"))
 }
 
-/// `$XDG_RUNTIME_DIR` if set. On macOS, the SystemL daemon ensures this is
-/// populated before any consumer runs.
+/// `$XDG_RUNTIME_DIR` if set and not empty. On macOS, the SystemL daemon
+/// ensures this is populated before any consumer runs.
 #[must_use]
 pub fn runtime_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
 /// `$XDG_STATE_HOME` or `~/.local/state`.

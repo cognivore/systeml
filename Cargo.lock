@@ -1292,6 +1292,7 @@ dependencies = [
  "nix",
  "once_cell",
  "systeml-unit",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

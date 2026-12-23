@@ -472,13 +472,34 @@ async fn print_status(proxy: &ManagerProxy<'_>, unit: &str) -> Result<()> {
 }
 
 fn default_socket_path() -> PathBuf {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(rt).join("systeml/private");
+    if let Some(rt) = systeml_unit::search::runtime_dir() {
+        return rt.join("systeml/private");
     }
+    let first = socket_under(std::env::temp_dir());
+    if first.exists() {
+        return first;
+    }
+    // launchd starts the daemon with the user's own temporary directory, which
+    // `TMPDIR` need not name here, as in a Nix shell or over SSH.
+    user_temp_dir()
+        .map(socket_under)
+        .filter(|socket| socket.exists())
+        .unwrap_or(first)
+}
+
+fn socket_under(temp_dir: PathBuf) -> PathBuf {
     let uid = nix::unistd::Uid::current().as_raw();
-    std::env::temp_dir()
-        .join(format!("systeml-{uid}"))
-        .join("systeml/private")
+    temp_dir.join(format!("systeml-{uid}/systeml/private"))
+}
+
+/// The temporary directory macOS gives the user, whatever `TMPDIR` says.
+fn user_temp_dir() -> Option<PathBuf> {
+    let output = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .ok()?;
+    let dir = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim_end());
+    dir.is_absolute().then_some(dir)
 }
 
 async fn connect(socket: &std::path::Path) -> Result<zbus::Connection> {
@@ -746,6 +767,12 @@ mod tests {
                 (name, unit)
             })
             .collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_user_has_a_temp_dir_of_their_own() {
+        assert!(user_temp_dir().unwrap().is_dir());
     }
 
     #[test]

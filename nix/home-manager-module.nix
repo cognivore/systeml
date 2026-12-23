@@ -184,10 +184,12 @@ in
         set +e
 
         # 1. Ensure XDG_RUNTIME_DIR. macOS has no convention for this, so
-        #    we synthesise one under $TMPDIR. The daemon and systemlctl
+        #    we synthesise one under the user's temporary directory, as the
+        #    daemon does: launchd gives it that one as $TMPDIR, which in a
+        #    Nix shell or over SSH names another. The daemon and systemlctl
         #    both honour $XDG_RUNTIME_DIR for the bus socket location.
         if [[ -z "''${XDG_RUNTIME_DIR:-}" ]]; then
-          export XDG_RUNTIME_DIR="''${TMPDIR:-/tmp}/systeml-$(id -u)"
+          export XDG_RUNTIME_DIR="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)systeml-$(id -u)"
         fi
         if [[ ! -d "$XDG_RUNTIME_DIR" ]]; then
           run mkdir -p "$XDG_RUNTIME_DIR"
