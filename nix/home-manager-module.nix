@@ -307,11 +307,12 @@ in
           fi
         fi
 
-        # 4. Wait briefly for the daemon's bus socket to appear, then run
-        #    daemon-reload. If the daemon never came up (e.g. crashing on
-        #    a config error), we fall through to sd-switch which will
-        #    surface its own errors.
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
+        # 4. Wait for the daemon's bus socket to appear, then run
+        #    daemon-reload. macOS checks a new binary before its first
+        #    start, which took 7 s once. If the daemon never came up (e.g.
+        #    crashing on a config error), we fall through to sd-switch
+        #    which will surface its own errors.
+        for _ in {1..75}; do
           if ${cfg.package}/bin/systemlctl --user is-system-running >/dev/null 2>&1; then
             break
           fi
