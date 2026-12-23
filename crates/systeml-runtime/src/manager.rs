@@ -235,6 +235,14 @@ impl Manager {
         let _ = self.events.send(UnitEvent::UnitNew(name));
     }
 
+    /// Whether a unit is active or on its way there.
+    fn is_up(&self, name: &UnitName) -> bool {
+        matches!(
+            self.unit_status(name).active,
+            ActiveState::Active | ActiveState::Activating | ActiveState::Reloading
+        )
+    }
+
     /// Look up the live status of a unit.
     pub fn unit_status(&self, name: &UnitName) -> UnitStatus {
         self.status
@@ -284,13 +292,20 @@ impl Manager {
             }
         }
 
-        // Drop status/services for units no longer present.
-        let removed: Vec<UnitName> = self
+        // Drop status/services for units no longer present, except services
+        // that run: they stay until they are stopped, since nothing else knows
+        // their process.
+        let (running, removed): (Vec<UnitName>, Vec<UnitName>) = self
             .units
             .keys()
             .filter(|n| !new_units.contains_key(*n))
             .cloned()
-            .collect();
+            .partition(|n| n.kind == UnitKind::Service && self.is_up(n));
+        for r in running {
+            if let Some(status) = self.status.get_mut(&r) {
+                status.load = LoadState::NotFound;
+            }
+        }
         for r in removed {
             self.status.shift_remove(&r);
             self.services.shift_remove(&r);
@@ -317,41 +332,16 @@ impl Manager {
                 });
             // Service runner: rebuild on every reload so a unit-file
             // change (e.g. a new ExecStart from `home-manager switch`)
-            // takes effect at the next start. Real systemd's
-            // `manager_reload` (src/core/manager.c:3555) serializes
-            // runtime state, drops every Unit struct, re-parses every
-            // fragment from disk, then deserializes the runtime state
-            // back — net effect: the spec is always fresh, but PIDs
-            // and child handles survive. We approximate that here:
-            // construct a new `ServiceRunner` from the freshly-parsed
-            // `ServiceUnit`, then transfer the live PID/child handle
-            // from the old runner so `stop()` can still signal the
-            // process. The supervisor task already holds an `Arc` to
-            // the old runner via `Arc::clone`, so its in-flight
-            // `child.wait()` is unaffected by us swapping the map
-            // entry.
-            //
-            // Without this, `daemon-reload` re-read the unit file but
-            // `start_unit` kept re-running the *old* `ExecStart`
-            // because `ServiceRunner` cached the original `svc` at
-            // construction. That bit a backup-home update: the wrapper
-            // path changed (new exclude file inside it), but
-            // post-`daemon-reload` runs invoked the previous wrapper
-            // and kept failing on TCC paths the new excludes had
-            // already covered.
+            // takes effect at the next start, around the same live service.
+            // Real systemd's `manager_reload` (src/core/manager.c:3555) has
+            // the same net effect: the spec is always fresh, but PIDs and
+            // child handles survive.
             if let UnitTypeData::Service(svc) = &lu.unit.kind {
-                let new_runner = ServiceRunner::new(name.clone(), svc.clone());
-                if let Some(old) = self.services.get(&name) {
-                    // Transfer in-flight tracking. State/sub mirror
-                    // what the manager's status already says (we
-                    // re-publish on the next start/stop), but the PID
-                    // and child handle are load-bearing for stop().
-                    *new_runner.state.lock().await = *old.state.lock().await;
-                    *new_runner.sub.lock().await = old.sub.lock().await.clone();
-                    *new_runner.main_pid.lock().await = *old.main_pid.lock().await;
-                    *new_runner.child.lock().await = old.child.lock().await.take();
-                }
-                self.services.insert(name.clone(), new_runner);
+                let runner = match self.services.get(&name) {
+                    Some(old) => old.redefined(svc.clone()),
+                    None => ServiceRunner::new(name.clone(), svc.clone()),
+                };
+                self.services.insert(name.clone(), runner);
             }
             self.units.insert(name.clone(), lu);
             self.status.insert(name.clone(), st);
@@ -583,10 +573,7 @@ impl Manager {
         // As in systemd, starting a unit that is up or on its way up is done
         // already. Starting it again would run a second copy that nothing
         // tracks.
-        if matches!(
-            self.unit_status(&name).active,
-            ActiveState::Active | ActiveState::Activating | ActiveState::Reloading
-        ) {
+        if self.is_up(&name) {
             let _ = self.events.send(UnitEvent::JobRemoved {
                 id,
                 unit: name,
@@ -629,28 +616,32 @@ impl Manager {
             .clone()
             .ok_or_else(|| anyhow!("manager self-weak not attached"))?;
         let events = self.events.clone();
+        let cycle = runner.begin_cycle();
         tokio::spawn(async move {
-            let outcome_result = runner.start().await;
+            let outcome_result = runner.start_in(cycle).await;
             if let Err(e) = &outcome_result {
                 warn!(unit = %name, error = format!("{e:#}"), "start failed");
             }
             if *runner.state.lock().await == ActiveState::Activating {
-                runner.abandon_start().await;
+                runner.abandon_start(cycle).await;
             }
-            let active = *runner.state.lock().await;
-            let sub = runner.sub.lock().await.clone();
             if let Some(arc) = weak.upgrade() {
                 let mut mgr = arc.write().await;
-                mgr.mark_state(&name, active, &sub);
-                if active == ActiveState::Active
-                    && !matches!(
-                        runner.svc.service_type,
-                        systeml_unit::service::ServiceType::Oneshot
-                            | systeml_unit::service::ServiceType::Dbus
-                    )
-                {
-                    if let Some(weak2) = mgr.self_weak.clone() {
-                        crate::service::supervise::spawn(weak2, runner.clone(), name.clone());
+                if runner.is_current(cycle) {
+                    let active = *runner.state.lock().await;
+                    let sub = runner.sub.lock().await.clone();
+                    mgr.mark_state(&name, active, &sub);
+                    if active == ActiveState::Active
+                        && runner.svc.service_type != systeml_unit::service::ServiceType::Oneshot
+                    {
+                        let manager = Arc::downgrade(&arc);
+                        crate::service::supervise::spawn(
+                            manager,
+                            Arc::clone(&runner),
+                            name.clone(),
+                            cycle,
+                        )
+                        .await;
                     }
                 }
             }
@@ -731,51 +722,8 @@ impl Manager {
         Ok(id)
     }
 
+    /// Start anything but a service (see [`Self::spawn_service_start`]).
     async fn run_start(&mut self, name: &UnitName, _mode: JobMode) -> Result<JobOutcome> {
-        // For .service units, drive the runner directly.
-        if name.kind == UnitKind::Service {
-            let runner = self
-                .services
-                .get(name)
-                .cloned()
-                .ok_or_else(|| anyhow!("no runner for {name}"))?;
-            let out = runner.start().await?;
-            let active = *runner.state.lock().await;
-            let sub = runner.sub.lock().await.clone();
-            if let Some(st) = self.status.get_mut(name) {
-                st.active = active;
-                st.sub.clone_from(&sub);
-            }
-            let _ = self.events.send(UnitEvent::StateChanged {
-                unit: name.clone(),
-                active,
-                sub,
-            });
-            // If the service is now Active and its lifecycle isn't already
-            // resolved by start() (i.e. anything except Type=oneshot, which
-            // returns synchronously, and Type=dbus, which we refuse), spawn
-            // a supervisor task so unexpected child exit lands in the
-            // manager and propagates to subscribers (timers, the bus).
-            if active == ActiveState::Active
-                && !matches!(
-                    runner.svc.service_type,
-                    systeml_unit::service::ServiceType::Oneshot
-                        | systeml_unit::service::ServiceType::Dbus
-                )
-            {
-                if let Some(weak) = self.self_weak.clone() {
-                    crate::service::supervise::spawn(weak, runner.clone(), name.clone());
-                } else {
-                    warn!(unit = %name,
-                        "manager has no self-weak; service exit will not be detected");
-                }
-            }
-            return Ok(if out.error.is_some() {
-                JobOutcome::Failed
-            } else {
-                JobOutcome::Done
-            });
-        }
         // Targets: simply mark active.
         if name.kind == UnitKind::Target {
             self.mark_state(name, ActiveState::Active, "active");

@@ -4,16 +4,15 @@
 //! reaches `Active`, the manager spawns one supervisor task per running
 //! unit. The supervisor:
 //!
-//! 1. Owns the `tokio::process::Child` (taken out of `ServiceRunner.child`)
-//!    or, for `Type=forking`, the daemon's PID. Direct children are awaited
+//! 1. Owns the `tokio::process::Child` (taken out of `Run.child`) or, for `Type=forking`, the daemon's PID. Direct children are awaited
 //!    via `Child::wait`; forked daemons are detected via periodic
 //!    `kill(pid, 0)` polling, since the daemon is a grandchild that the
 //!    parent reaped.
 //! 2. On exit, classifies the status, updates the runner's `state`/`sub`,
 //!    and calls `Manager::mark_state` so subscribers (timers, the bus) see
 //!    `StateChanged` immediately.
-//! 3. Bails out without touching state if `ServiceRunner.is_stopping()` is
-//!    set — the explicit `stop()` path will set the final state itself.
+//! 3. Bails out without touching state once its cycle is over: a `stop()` sets
+//!    the final state itself, and a new start has a supervisor of its own.
 //!
 //! This is the moral equivalent of systemd's `service_sigchld_event`: a
 //! single point where unexpected child death turns into a unit state
@@ -21,52 +20,49 @@
 //! stay reported as `Active/running` forever.
 
 use crate::manager::Manager;
-use crate::service::ServiceRunner;
+use crate::service::runner::{Cycle, ServiceRunner};
 use crate::state::ActiveState;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use systeml_unit::service::ServiceType;
 use systeml_unit::UnitName;
+use tokio::process::Child;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-/// Spawn a supervisor task for `runner`. Returns immediately; the task runs
-/// until the underlying process exits or [`ServiceRunner::request_stop`]
-/// is signalled.
-pub fn spawn(manager: Weak<RwLock<Manager>>, runner: Arc<ServiceRunner>, name: UnitName) {
-    tokio::spawn(supervise(manager, runner, name));
-}
-
-async fn supervise(manager: Weak<RwLock<Manager>>, runner: Arc<ServiceRunner>, name: UnitName) {
-    debug!(unit = %name, "service supervisor started");
-    let exit = wait_for_exit(&runner).await;
-    if runner.is_stopping() {
-        debug!(unit = %name, "supervisor: stop requested; leaving final state to stop()");
-        return;
-    }
-
-    // Classify and update the runner's local state.
-    let (active, sub) = match exit {
-        ExitObservation::Clean => (ActiveState::Inactive, "dead"),
-        ExitObservation::Failed => (ActiveState::Failed, "failed"),
-        ExitObservation::NoChild => {
-            // Nothing to watch (Type=oneshot reached this path or the
-            // child was already taken). Don't touch state.
+/// Watch the main process of `cycle`. The caller holds the manager's write
+/// lock and has checked that the cycle is current, so what is taken from the
+/// runner here belongs to it.
+pub(crate) async fn spawn(
+    manager: Weak<RwLock<Manager>>,
+    runner: Arc<ServiceRunner>,
+    name: UnitName,
+    cycle: Cycle,
+) {
+    let child = runner.child.lock().await.take();
+    let pid = *runner.main_pid.lock().await;
+    tokio::spawn(async move {
+        debug!(unit = %name, "service supervisor started");
+        // The lock is taken after the wait: a stop holds it while it waits for
+        // the process to end.
+        let exit = wait_for_exit(child, pid).await;
+        let Some(manager) = manager.upgrade() else {
+            return; // The daemon is shutting down.
+        };
+        let mut manager = manager.write().await;
+        if !runner.is_current(cycle) {
+            debug!(unit = %name, "supervisor: superseded by a stop or another start");
             return;
         }
-    };
-    *runner.state.lock().await = active;
-    *runner.sub.lock().await = sub.into();
-    *runner.main_pid.lock().await = None;
-
-    info!(unit = %name, ?active, sub, "service exited");
-
-    let Some(arc) = manager.upgrade() else {
-        // Manager is gone (daemon shutting down). Nothing to broadcast.
-        return;
-    };
-    let mut mgr = arc.write().await;
-    mgr.mark_state(&name, active, sub);
+        let (active, sub) = match exit {
+            ExitObservation::Clean => (ActiveState::Inactive, "dead"),
+            ExitObservation::Failed => (ActiveState::Failed, "failed"),
+            ExitObservation::NoChild => return,
+        };
+        runner.enter(cycle, active, sub).await;
+        *runner.main_pid.lock().await = None;
+        info!(unit = %name, ?active, sub, "service exited");
+        manager.mark_state(&name, active, sub);
+    });
 }
 
 enum ExitObservation {
@@ -75,62 +71,16 @@ enum ExitObservation {
     NoChild,
 }
 
-async fn wait_for_exit(runner: &ServiceRunner) -> ExitObservation {
-    match runner.svc.service_type {
-        ServiceType::Forking => wait_forking(runner).await,
-        ServiceType::Oneshot => {
-            // Oneshot lifecycle is fully resolved inside `runner.start()`.
-            // The supervisor should never be spawned for oneshot.
-            ExitObservation::NoChild
-        }
-        ServiceType::Dbus => {
-            // Dbus is rejected at start time; supervisor must never be
-            // spawned for it.
-            ExitObservation::NoChild
-        }
-        ServiceType::Simple
-        | ServiceType::Exec
-        | ServiceType::Idle
-        | ServiceType::Notify
-        | ServiceType::NotifyReload => wait_direct_child(runner).await,
-    }
-}
-
-/// Direct-child types: take the `Child` out of the runner and await its
-/// exit. If another path (a racing `stop()`) already took it, fall back to
-/// PID-based waiting against the recorded `main_pid`.
-async fn wait_direct_child(runner: &ServiceRunner) -> ExitObservation {
-    let mut child = runner.child.lock().await.take();
-    if let Some(child) = child.as_mut() {
+/// A direct child is awaited. A `Type=forking` daemon is a grandchild of which
+/// only the PID (from `PIDFile=`) is known, so that is polled.
+async fn wait_for_exit(child: Option<Child>, pid: Option<i32>) -> ExitObservation {
+    if let Some(mut child) = child {
         match child.wait().await {
-            Ok(status) => {
-                use std::os::unix::process::ExitStatusExt;
-                if status.success() {
-                    return ExitObservation::Clean;
-                }
-                if status.code().is_some() || status.signal().is_some() {
-                    return ExitObservation::Failed;
-                }
-                return ExitObservation::Failed;
-            }
-            Err(e) => {
-                warn!(error = %e, "child.wait() failed; falling back to pid poll");
-            }
+            Ok(status) if status.success() => return ExitObservation::Clean,
+            Ok(_) => return ExitObservation::Failed,
+            Err(e) => warn!(error = %e, "child.wait() failed; falling back to pid poll"),
         }
     }
-    // No Child handle (or wait failed) — poll the recorded PID.
-    let pid = *runner.main_pid.lock().await;
-    match pid {
-        Some(p) => poll_pid_gone(p).await,
-        None => ExitObservation::NoChild,
-    }
-}
-
-/// `Type=forking`: the daemon is a grandchild. We have its PID (read from
-/// `PIDFile=` during `start_forking`) but no `Child` handle. Poll
-/// `kill(pid, 0)` until the kernel reports `ESRCH`.
-async fn wait_forking(runner: &ServiceRunner) -> ExitObservation {
-    let pid = *runner.main_pid.lock().await;
     match pid {
         Some(p) => poll_pid_gone(p).await,
         None => ExitObservation::NoChild,

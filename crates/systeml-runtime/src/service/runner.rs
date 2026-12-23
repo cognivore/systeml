@@ -19,7 +19,7 @@ use crate::state::ActiveState;
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use systeml_unit::exec::{ExecCommand, ExecFlags};
@@ -39,13 +39,29 @@ pub struct StartOutcome {
     pub error: Option<String>,
 }
 
+impl StartOutcome {
+    fn overtaken() -> Self {
+        Self {
+            active: false,
+            error: Some("overtaken by a stop or another start".into()),
+        }
+    }
+}
+
 /// Supervises one .service unit. Owned by the manager and cloned by Arc.
 pub struct ServiceRunner {
     /// Unit name (used for logging + journal-fallback paths).
     pub unit: UnitName,
     /// Parsed service definition.
     pub svc: ServiceUnit,
-    /// Tracked main child (if any).
+    run: Arc<Run>,
+}
+
+/// The live side of a service: its process and its state. A `daemon-reload`
+/// replaces the definition around it, never this, so whoever holds the runner
+/// from before the reload still sees and changes the same service.
+pub struct Run {
+    /// Tracked main child (if any). The supervisor takes it out to await it.
     pub child: Mutex<Option<Child>>,
     /// Last observed pid (used for forking + notify protocols).
     pub main_pid: Mutex<Option<i32>>,
@@ -59,19 +75,26 @@ pub struct ServiceRunner {
     pub restarts: Mutex<u32>,
     /// Last process outcome (used for `Restart=` decisions).
     pub last_outcome: Mutex<Option<ProcessOutcome>>,
-    /// Set by `request_stop()` (called from `stop()`) so the supervisor
-    /// task knows not to write its own final state — `stop()` does that.
-    /// Without this flag, supervisor and stop race to set
-    /// `state`/`sub` after the child exits in response to `SIGTERM`.
-    pub stopping: AtomicBool,
+    cycle: AtomicU64,
+}
+
+/// One life of a service: from a start until the next start or stop. Work that
+/// belongs to an earlier one (its supervisor, a start that a stop overtook)
+/// finds it is no longer current and leaves the service alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cycle(u64);
+
+impl std::ops::Deref for ServiceRunner {
+    type Target = Run;
+    fn deref(&self) -> &Run {
+        &self.run
+    }
 }
 
 impl ServiceRunner {
     /// New, idle runner.
     pub fn new(unit: UnitName, svc: ServiceUnit) -> Arc<Self> {
-        Arc::new(Self {
-            unit,
-            svc,
+        let run = Arc::new(Run {
             child: Mutex::new(None),
             main_pid: Mutex::new(None),
             state: Mutex::new(ActiveState::Inactive),
@@ -79,33 +102,65 @@ impl ServiceRunner {
             status: Mutex::new(None),
             restarts: Mutex::new(0),
             last_outcome: Mutex::new(None),
-            stopping: AtomicBool::new(false),
+            cycle: AtomicU64::new(0),
+        });
+        Arc::new(Self { unit, svc, run })
+    }
+
+    /// The same service under a new definition, which its next start uses.
+    pub fn redefined(&self, svc: ServiceUnit) -> Arc<Self> {
+        Arc::new(Self {
+            unit: self.unit.clone(),
+            svc,
+            run: Arc::clone(&self.run),
         })
     }
 
-    /// Tell the supervisor task that an explicit stop is in progress.
-    /// `stop()` will set the final state itself; the supervisor must not
-    /// race with that.
-    pub fn request_stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+    /// Begin a new cycle, which ends the current one. The manager does this
+    /// under its write lock, so a check under that lock stays true.
+    pub fn begin_cycle(&self) -> Cycle {
+        Cycle(self.cycle.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
-    /// Whether `stop()` has signalled an explicit teardown.
-    pub fn is_stopping(&self) -> bool {
-        self.stopping.load(Ordering::SeqCst)
+    /// Whether nothing was started or stopped since `cycle` began.
+    pub fn is_current(&self, cycle: Cycle) -> bool {
+        self.cycle.load(Ordering::SeqCst) == cycle.0
     }
 
-    /// Clear the stop signal. Called when a fresh `start()` begins so the
-    /// new lifecycle starts unflagged.
-    pub fn clear_stop(&self) {
-        self.stopping.store(false, Ordering::SeqCst);
+    /// Change the state on behalf of `cycle`.
+    pub async fn enter(&self, cycle: Cycle, state: ActiveState, sub: &str) {
+        let mut current = self.state.lock().await;
+        if self.is_current(cycle) {
+            *current = state;
+            *self.sub.lock().await = sub.into();
+        }
+    }
+
+    /// Record the main process of `cycle`. If a stop or another start overtook
+    /// the start, neither can know this process: end it here.
+    async fn claim_main(&self, cycle: Cycle, pid: i32, child: Option<Child>) -> bool {
+        let mut main_pid = self.main_pid.lock().await;
+        if self.is_current(cycle) {
+            *main_pid = Some(pid);
+            *self.child.lock().await = child;
+            return true;
+        }
+        drop(main_pid);
+        Target::ProcessGroup(pid).send(nix::sys::signal::Signal::SIGKILL);
+        if let Some(mut child) = child {
+            let _ = child.wait().await;
+        }
+        false
     }
 
     /// Run the start sequence end-to-end. Sets `state` to `Active` on success.
     pub async fn start(&self) -> Result<StartOutcome> {
-        self.clear_stop();
-        *self.state.lock().await = ActiveState::Activating;
-        *self.sub.lock().await = "start-pre".into();
+        self.start_in(self.begin_cycle()).await
+    }
+
+    /// [`Self::start`] in a cycle the caller has begun.
+    pub async fn start_in(&self, cycle: Cycle) -> Result<StartOutcome> {
+        self.enter(cycle, ActiveState::Activating, "start-pre").await;
 
         let env = resolve_environment(&self.svc)?;
 
@@ -113,8 +168,7 @@ impl ServiceRunner {
         for cmd in &self.svc.exec_condition {
             let st = self.run_oneshot(cmd, &env, &[]).await?;
             if !st.success() && !cmd.flags.contains(ExecFlags::IGNORE_FAILURE) {
-                *self.state.lock().await = ActiveState::Inactive;
-                *self.sub.lock().await = "dead".into();
+                self.enter(cycle, ActiveState::Inactive, "dead").await;
                 return Ok(StartOutcome {
                     active: false,
                     error: Some("ExecCondition failed".into()),
@@ -126,8 +180,7 @@ impl ServiceRunner {
         for cmd in &self.svc.exec_start_pre {
             let st = self.run_oneshot(cmd, &env, &[]).await?;
             if !st.success() && !cmd.flags.contains(ExecFlags::IGNORE_FAILURE) {
-                *self.state.lock().await = ActiveState::Failed;
-                *self.sub.lock().await = "failed".into();
+                self.enter(cycle, ActiveState::Failed, "failed").await;
                 return Ok(StartOutcome {
                     active: false,
                     error: Some("ExecStartPre failed".into()),
@@ -136,17 +189,17 @@ impl ServiceRunner {
         }
 
         // ExecStart.
-        *self.sub.lock().await = "start".into();
+        self.enter(cycle, ActiveState::Activating, "start").await;
         let exec_start = match self.svc.exec_start.first() {
             Some(c) => c,
             None if matches!(self.svc.service_type, ServiceType::Oneshot) => {
                 // Oneshot can have no ExecStart (used as a placeholder).
-                *self.state.lock().await = if self.svc.remain_after_exit {
+                let state = if self.svc.remain_after_exit {
                     ActiveState::Active
                 } else {
                     ActiveState::Inactive
                 };
-                *self.sub.lock().await = "dead".into();
+                self.enter(cycle, state, "dead").await;
                 return Ok(StartOutcome {
                     active: self.svc.remain_after_exit,
                     error: None,
@@ -189,14 +242,14 @@ impl ServiceRunner {
         // anything special here.
 
         match self.svc.service_type {
-            ServiceType::Oneshot => self.start_oneshot(exec_start, &env).await,
-            ServiceType::Forking => self.start_forking(exec_start, &env).await,
+            ServiceType::Oneshot => self.start_oneshot(cycle, exec_start, &env).await,
+            ServiceType::Forking => self.start_forking(cycle, exec_start, &env).await,
             ServiceType::Simple | ServiceType::Exec | ServiceType::Idle => {
-                self.start_simple(exec_start, &env).await
+                self.start_simple(cycle, exec_start, &env).await
             }
             ServiceType::Notify | ServiceType::NotifyReload => {
                 let sock = notify_sock.take().expect("notify socket built above");
-                self.start_notify(exec_start, &env, &notify_extra, sock)
+                self.start_notify(cycle, exec_start, &env, &notify_extra, sock)
                     .await
             }
             ServiceType::Dbus => {
@@ -207,8 +260,7 @@ impl ServiceRunner {
                 // (own this BusName before declaring readiness) is not
                 // something we can fulfil, and pretending otherwise would
                 // hide a misconfiguration.
-                *self.state.lock().await = ActiveState::Failed;
-                *self.sub.lock().await = "failed".into();
+                self.enter(cycle, ActiveState::Failed, "failed").await;
                 Err(anyhow!(
                     "Type=dbus is not supported on macOS (no system D-Bus broker); \
                      change the unit to Type=notify or Type=simple"
@@ -227,19 +279,25 @@ impl ServiceRunner {
     /// End a start that got stuck halfway: the program could not be run, or
     /// it did not report readiness in time. Nothing of it may stay behind,
     /// since the unit can be started again.
-    pub async fn abandon_start(&self) {
-        if let Some(pid) = self.main_pid.lock().await.take() {
+    pub async fn abandon_start(&self, cycle: Cycle) {
+        let mut main_pid = self.main_pid.lock().await;
+        if !self.is_current(cycle) {
+            return;
+        }
+        let (pid, child) = (main_pid.take(), self.child.lock().await.take());
+        drop(main_pid);
+        if let Some(pid) = pid {
             Target::ProcessGroup(pid).send(nix::sys::signal::Signal::SIGKILL);
         }
-        if let Some(mut child) = self.child.lock().await.take() {
+        if let Some(mut child) = child {
             let _ = child.wait().await;
         }
-        *self.state.lock().await = ActiveState::Failed;
-        *self.sub.lock().await = "failed".into();
+        self.enter(cycle, ActiveState::Failed, "failed").await;
     }
 
     async fn start_simple(
         &self,
+        cycle: Cycle,
         cmd: &ExecCommand,
         env: &BTreeMap<String, String>,
     ) -> Result<StartOutcome> {
@@ -248,12 +306,11 @@ impl ServiceRunner {
             .spawn()
             .with_context(|| format!("spawn {}", cmd.program))?;
         setup_journal_loggers(&mut child, &self.svc, &self.unit.to_string());
-        if let Some(pid) = child.id() {
-            *self.main_pid.lock().await = Some(pid as i32);
+        let pid = child.id().context("the program ended before it had a pid")? as i32;
+        if !self.claim_main(cycle, pid, Some(child)).await {
+            return Ok(StartOutcome::overtaken());
         }
-        *self.child.lock().await = Some(child);
-        *self.state.lock().await = ActiveState::Active;
-        *self.sub.lock().await = "running".into();
+        self.enter(cycle, ActiveState::Active, "running").await;
 
         // ExecStartPost (best-effort).
         for c in &self.svc.exec_start_post {
@@ -267,25 +324,25 @@ impl ServiceRunner {
 
     async fn start_oneshot(
         &self,
+        cycle: Cycle,
         cmd: &ExecCommand,
         env: &BTreeMap<String, String>,
     ) -> Result<StartOutcome> {
         let st = self.run_oneshot(cmd, env, &[]).await?;
         if !st.success() && !cmd.flags.contains(ExecFlags::IGNORE_FAILURE) {
-            *self.state.lock().await = ActiveState::Failed;
-            *self.sub.lock().await = "failed".into();
+            self.enter(cycle, ActiveState::Failed, "failed").await;
             return Ok(StartOutcome {
                 active: false,
                 error: Some(format!("oneshot exit {st:?}")),
             });
         }
         let active = self.svc.remain_after_exit;
-        *self.state.lock().await = if active {
+        let state = if active {
             ActiveState::Active
         } else {
             ActiveState::Inactive
         };
-        *self.sub.lock().await = "dead".into();
+        self.enter(cycle, state, "dead").await;
 
         for c in &self.svc.exec_start_post {
             let _ = self.run_oneshot(c, env, &[]).await;
@@ -298,6 +355,7 @@ impl ServiceRunner {
 
     async fn start_forking(
         &self,
+        cycle: Cycle,
         cmd: &ExecCommand,
         env: &BTreeMap<String, String>,
     ) -> Result<StartOutcome> {
@@ -317,18 +375,18 @@ impl ServiceRunner {
         if let Some(pf) = self.svc.pid_file.as_deref() {
             let deadline = Instant::now() + timeout;
             if let Some(pid) = read_with_retry(pf, deadline).await {
-                *self.main_pid.lock().await = Some(pid);
+                if !self.claim_main(cycle, pid, None).await {
+                    return Ok(StartOutcome::overtaken());
+                }
             } else if !self.svc.guess_main_pid {
-                *self.state.lock().await = ActiveState::Failed;
-                *self.sub.lock().await = "failed".into();
+                self.enter(cycle, ActiveState::Failed, "failed").await;
                 return Ok(StartOutcome {
                     active: false,
                     error: Some("PIDFile not produced in TimeoutStartSec".into()),
                 });
             }
         }
-        *self.state.lock().await = ActiveState::Active;
-        *self.sub.lock().await = "running".into();
+        self.enter(cycle, ActiveState::Active, "running").await;
         for c in &self.svc.exec_start_post {
             let _ = self.run_oneshot(c, env, &[]).await;
         }
@@ -340,6 +398,7 @@ impl ServiceRunner {
 
     async fn start_notify(
         &self,
+        cycle: Cycle,
         cmd: &ExecCommand,
         env: &BTreeMap<String, String>,
         extra_env: &[(String, String)],
@@ -350,10 +409,10 @@ impl ServiceRunner {
             .spawn()
             .with_context(|| format!("spawn {}", cmd.program))?;
         setup_journal_loggers(&mut child, &self.svc, &self.unit.to_string());
-        if let Some(pid) = child.id() {
-            *self.main_pid.lock().await = Some(pid as i32);
+        let pid = child.id().context("the program ended before it had a pid")? as i32;
+        if !self.claim_main(cycle, pid, Some(child)).await {
+            return Ok(StartOutcome::overtaken());
         }
-        *self.child.lock().await = Some(child);
 
         // Wait for READY=1 with TimeoutStartSec.
         let timeout = self
@@ -397,8 +456,7 @@ impl ServiceRunner {
                 break;
             }
         }
-        *self.state.lock().await = ActiveState::Active;
-        *self.sub.lock().await = "running".into();
+        self.enter(cycle, ActiveState::Active, "running").await;
         for c in &self.svc.exec_start_post {
             let _ = self.run_oneshot(c, env, &[]).await;
         }
@@ -453,9 +511,8 @@ impl ServiceRunner {
     /// Stop the unit. Runs `ExecStop`, sends `KillSignal` (default `SIGTERM`),
     /// then `SIGKILL` after `TimeoutStopSec`.
     pub async fn stop(&self) -> Result<()> {
-        // Tell the supervisor we own the final state transition so it
-        // doesn't write a competing Inactive/Failed when the child exits.
-        self.request_stop();
+        // From here on the supervisor leaves the state to us.
+        self.begin_cycle();
         *self.state.lock().await = ActiveState::Deactivating;
         *self.sub.lock().await = "stop".into();
         let env = resolve_environment(&self.svc).context("resolve EnvironmentFile= for stop")?;

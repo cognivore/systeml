@@ -267,10 +267,70 @@ async fn a_service_that_could_not_start_can_be_started_again() {
 
 #[tokio::test]
 async fn a_service_that_never_reports_ready_is_ended() {
-    let unit = "[Service]\nType=notify\nExecStart=@/main\nTimeoutStartSec=300ms\n";
+    let unit = "[Service]\nType=notify\nExecStart=@/main\nTimeoutStartSec=2s\n";
     let s = Systeml::start(&[("main.service", unit)]).await;
     s.script("main", MAIN);
     s.job("StartUnit", "main.service").await;
     s.wait_state("main.service", "failed/failed").await;
     gone(s.pid("main.pids", 1).await).await;
+}
+
+#[tokio::test]
+async fn a_stop_after_a_reload_ends_as_stopped() {
+    let s = Systeml::start(&[("main.service", "[Service]\nExecStart=@/main\n")]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 1).await;
+    s.call("Reload", &()).await;
+    s.job("StopUnit", "main.service").await;
+    gone(pid).await;
+    // Whatever still waits to change the state does so before this reload.
+    s.call("Reload", &()).await;
+    assert_eq!(s.state("main.service").await, "inactive/dead");
+}
+
+#[tokio::test]
+async fn a_running_service_whose_unit_file_is_gone_can_be_stopped() {
+    let s = Systeml::start(&[("main.service", "[Service]\nExecStart=@/main\n")]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    let pid = s.pid("main.pids", 1).await;
+    fs::remove_file(s.unit_path("main.service")).unwrap();
+    s.call("Reload", &()).await;
+    s.job("StopUnit", "main.service").await;
+    gone(pid).await;
+    s.call("Reload", &()).await;
+    assert_eq!(s.state("main.service").await, "not loaded");
+}
+
+#[tokio::test]
+async fn a_stop_during_the_start_prevents_it() {
+    let unit = "[Service]\nExecStartPre=/bin/sleep 0.3\nExecStart=@/main\n";
+    let s = Systeml::start(&[("main.service", unit)]).await;
+    s.script("main", MAIN);
+    s.job("StartUnit", "main.service").await;
+    s.job("StopUnit", "main.service").await;
+    s.stays_at("main.pids", 0).await;
+    assert_eq!(s.state("main.service").await, "inactive/dead");
+    // Three starts, of which the last counts.
+    for method in ["StartUnit", "RestartUnit", "RestartUnit"] {
+        s.job(method, "main.service").await;
+    }
+    s.wait_state("main.service", "active/running").await;
+    gone_but_last(&s).await;
+}
+
+/// Wait until, of all the processes that ran `MAIN`, only the last is left.
+async fn gone_but_last(s: &Systeml) {
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let pids = s.lines("main.pids", 1).await;
+        let alive: Vec<bool> = pids.iter().map(|p| alive(p.parse().unwrap())).collect();
+        let (last, earlier) = alive.split_last().unwrap();
+        if *last && !earlier.contains(&true) {
+            return;
+        }
+        assert!(Instant::now() < end, "{pids:?}: {alive:?}\n{}", s.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
