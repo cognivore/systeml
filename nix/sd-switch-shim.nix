@@ -30,6 +30,7 @@ pkgs.writeShellApplication {
     systeml
     pkgs.coreutils
     pkgs.diffutils
+    pkgs.findutils
     pkgs.gnugrep
     pkgs.gnused
   ];
@@ -147,7 +148,7 @@ pkgs.writeShellApplication {
         method="$(switch_method_of "$newFile")"
         log "changed: $name (X-SwitchMethod=$method)"
         apply_change "$name" "$method"
-      done < <(find "$NEW_UNITS" -maxdepth 1 -type f -print0)
+      done < <(find -L "$NEW_UNITS" -maxdepth 1 -type f -print0)
     fi
 
     # 2) Removed units.
@@ -160,7 +161,7 @@ pkgs.writeShellApplication {
         log "removed unit: $name"
         run systemlctl --user stop    "$name"
         run systemlctl --user disable "$name"
-      done < <(find "$OLD_UNITS" -maxdepth 1 -type f -print0)
+      done < <(find -L "$OLD_UNITS" -maxdepth 1 -type f -print0)
     fi
   '';
 }

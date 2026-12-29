@@ -57,9 +57,14 @@
           systeml = pkgs.callPackage ./nix/package.nix { };
         };
 
-        checks.home-manager-module = pkgs.callPackage ./nix/home-manager-check.nix {
-          inherit home-manager;
-          module = self.homeManagerModules.default;
+        checks = {
+          home-manager-module = pkgs.callPackage ./nix/home-manager-check.nix {
+            inherit home-manager;
+            module = self.homeManagerModules.default;
+          };
+          sd-switch-shim = pkgs.callPackage ./nix/sd-switch-check.nix {
+            inherit (self.packages.${system}) systeml;
+          };
         };
 
         formatter = pkgs.nixfmt;
