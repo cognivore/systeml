@@ -334,12 +334,50 @@ in
           newUnitsDir=${pkgs.emptyDirectory}
         fi
 
-        ${lib.getExe sdSwitchShim} \
-          ''${DRY_RUN:+--dry-run} ''${VERBOSE_ARG:-} \
-          ''${oldUnitsDir:+--old-units "$oldUnitsDir"} \
-          --new-units "$newUnitsDir" || true
+        # Its standard output is its account of the actions that failed,
+        # empty when none did. What it says as it goes is on standard error.
+        systemlSwitchStatus=0
+        systemlSwitchAccount="$(
+          ${lib.getExe sdSwitchShim} \
+            ''${DRY_RUN:+--dry-run} ''${VERBOSE_ARG:-} \
+            ''${oldUnitsDir:+--old-units "$oldUnitsDir"} \
+            --new-units "$newUnitsDir"
+        )" || systemlSwitchStatus=$?
 
         unset newUnitsDir oldUnitsDir
+
+        # 6. Units that were not brought onto this generation must not pass
+        #    for a finished switch. The steps after this one still run: the
+        #    generation is installed by now whatever SystemL did, and its
+        #    links and launch agents belong to it. So the failure is said
+        #    here, and said again as the last words of the activation, which
+        #    then ends with an error.
+        if (( systemlSwitchStatus != 0 )); then
+          systemlSwitchFailure() {
+            if [[ -n "$systemlSwitchAccount" ]]; then
+              errorEcho "systeml: Home Manager installed this generation, but SystemL did not bring every unit onto it."
+              errorEcho "$systemlSwitchAccount"
+              errorEcho "systeml: The unit files on disk are now newer than what runs: each unit named above still runs what was started before this switch, or does not run. SystemL's log says why: ${logDir}/systeml.err.log. A later switch acts on a unit only when its file changes again, so run each command above by hand once the cause is repaired."
+            else
+              errorEcho "systeml: sd-switch ended with status $systemlSwitchStatus before it could say which unit actions failed, so which units are on this generation is not known. Home Manager installed the generation: the unit files on disk may be newer than what runs. What sd-switch said is above, under \"Activating reloadSystemd\". Compare \`systemlctl --user list-units\` with the units this switch changed, and restart those left behind."
+            fi
+          } >&2
+          errorEcho "systeml: the units were not all switched. The rest of the activation goes on; this is reported again when it ends, and it ends with an error." >&2
+
+          # Home Manager has an exit action of its own (it removes a
+          # temporary GC root). It still runs, first, and sees the status
+          # it would have seen.
+          eval "systemlEarlierExit=( $(trap -p EXIT) )"
+          systemlLeave() {
+            set +e
+            (exit "$1")
+            eval "''${systemlEarlierExit[2]:-}"
+            systemlSwitchFailure
+            if (( $1 == 0 )); then exit 1; fi
+            exit "$1"
+          }
+          trap 'systemlLeave $?' EXIT
+        fi
         set -e
       ''
     );
