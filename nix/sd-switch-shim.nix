@@ -26,14 +26,20 @@
 #   keep-old             -> no-op (operator handles manually)
 pkgs.writeShellApplication {
   name = "sd-switch";
+  # Every program the script runs. The caller's PATH is not used: Home
+  # Manager's activation has neither gawk nor /usr/bin on it, while a shell and
+  # a Nix build have, so a program missing here would otherwise show up only
+  # during a real switch.
   runtimeInputs = [
     systeml
     pkgs.coreutils
     pkgs.diffutils
     pkgs.findutils
+    pkgs.gawk
     pkgs.gnugrep
     pkgs.gnused
   ];
+  inheritPath = false;
   # shellcheck SC2034 is fired on TIMEOUT_MS, which we accept on the
   # CLI for sd-switch upstream compatibility but never read — the daemon's
   # own job timeout governs completion. shellcheck-ignore at the

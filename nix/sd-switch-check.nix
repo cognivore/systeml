@@ -75,8 +75,15 @@ pkgs.runCommand "systeml-sd-switch-shim-check" { } ''
   ln -s "$work/store/added.service" "$work/new/added.service"
   ln -s "$work/store/added.service" "$work/new/default.target.wants/added.service"
 
-  log="$("${sdSwitch}/bin/sd-switch" --dry-run --verbose --old-units "$work/old" --new-units "$work/new" 2>&1)"
+  # In an emptied environment: this build has gawk and more on its PATH, and
+  # Home Manager's activation has not. The shim must carry what it runs.
+  status=0
+  log="$(env -i "${sdSwitch}/bin/sd-switch" --dry-run --verbose --old-units "$work/old" --new-units "$work/new" 2>&1)" || status=$?
   printf '%s\n' "$log"
+  if [[ $status -ne 0 ]]; then
+    echo "sd-switch ended with status $status in an emptied environment" >&2
+    exit 1
+  fi
 
   assert_has() {
     if ! printf '%s\n' "$log" | grep -Fq -- "$1"; then
