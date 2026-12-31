@@ -543,3 +543,31 @@ async fn a_taken_over_service_is_restarted_after_a_crash_only() {
     s.wait_state("main.service", "inactive/dead").await;
     s.stays_at("main.pids", 2).await;
 }
+
+/// A service may end itself with an error status to be started again: omfp
+/// does, with status 76, to move to a newly installed version. The daemon
+/// that sees it end may be one that only took the service over, after an
+/// update of SystemL, and it must still restart it.
+#[tokio::test]
+async fn a_taken_over_service_that_ends_itself_with_an_error_is_restarted() {
+    let unit = "[Service]\nExecStart=@/main\nRestart=on-failure\nRestartSec=100ms\n";
+    let mut s = Systeml::start(&[("main.service", unit)]).await;
+    // Ends with status 76 once the file named after its own pid exists.
+    s.script(
+        "main",
+        "echo $$ >> @/main.pids; while [ ! -e @/leave.$$ ]; do sleep 0.05; done; exit 76",
+    );
+    s.job("StartUnit", "main.service").await;
+    let first = s.pid("main.pids", 1).await;
+    // As a switch that brings a new SystemL does.
+    s.replace_daemon(Signal::SIGTERM).await;
+    assert_eq!(s.state("main.service").await, "active/running");
+    assert!(alive(first));
+
+    fs::write(s.path(&format!("leave.{first}")), "").unwrap();
+    gone(first).await;
+    let second = s.pid("main.pids", 2).await;
+    assert_ne!(first, second);
+    s.wait_state("main.service", "active/running").await;
+    assert!(alive(second));
+}
