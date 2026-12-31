@@ -24,6 +24,12 @@
 #   reload               -> systemlctl reload NAME
 #   stop-start           -> systemlctl stop NAME ; systemlctl start NAME
 #   keep-old             -> no-op (operator handles manually)
+#
+# An action that fails does not stop the others. Each one is said on standard
+# error as it happens. When every unit has been tried, standard output gets the
+# account of what failed (nothing when all went well) and the exit status is 1.
+# A caller that drops that status hides units left on an older generation: the
+# unit files on disk are then newer than what runs.
 pkgs.writeShellApplication {
   name = "sd-switch";
   # Every program the script runs. The caller's PATH is not used: Home
@@ -55,15 +61,23 @@ pkgs.writeShellApplication {
     OLD_UNITS=""
     NEW_UNITS=""
     TIMEOUT_MS=0
+    # What did not happen, one entry each, in the order it was tried.
+    FAILED=()
 
-    log()  { if [[ $VERBOSE -eq 1 ]]; then printf '[sd-switch] %s\n' "$*" >&2; fi; }
-    warn() { printf '[sd-switch] warning: %s\n' "$*" >&2; }
-    run()  {
+    log()    { if [[ $VERBOSE -eq 1 ]]; then printf '[sd-switch] %s\n' "$*" >&2; fi; }
+    failed() { FAILED+=("$1"); printf '[sd-switch] failed: %s\n' "$1" >&2; }
+    run()    {
       if [[ $DRY_RUN -eq 1 ]]; then
         printf '[sd-switch] would run: %s\n' "$*" >&2
-      else
-        log "running: $*"
-        "$@" || warn "command failed: $*"
+        return 0
+      fi
+      log "running: $*"
+      local status=0
+      # The command's own words go to standard error with ours: standard
+      # output is kept for the account of what failed.
+      "$@" >&2 || status=$?
+      if [[ $status -ne 0 ]]; then
+        failed "$* (exit status $status)"
       fi
     }
 
@@ -122,9 +136,9 @@ pkgs.writeShellApplication {
         # Fail loudly on an unknown method. Silently picking restart could
         # bounce a unit the user explicitly told us to handle differently
         # (e.g. they typo'd "stop_start"). Better to surface the typo than
-        # restart a database without warning.
-        *)          echo "sd-switch: $name: unknown X-SwitchMethod '$method'" >&2
-                    exit 2 ;;
+        # restart a database without warning. The unit is left as it is and
+        # the other units are still tried.
+        *)          failed "$name: unknown X-SwitchMethod '$method', so nothing was done to it" ;;
       esac
     }
 
@@ -168,6 +182,18 @@ pkgs.writeShellApplication {
         run systemlctl --user stop    "$name"
         run systemlctl --user disable "$name"
       done < <(find -L "$OLD_UNITS" -maxdepth 1 -type f -print0)
+    fi
+
+    # 3) The account, for whoever called: every unit was tried, these actions
+    #    did not happen.
+    if [[ ''${#FAILED[@]} -gt 0 ]]; then
+      if [[ ''${#FAILED[@]} -eq 1 ]]; then
+        printf '1 action failed:\n'
+      else
+        printf '%d actions failed:\n' "''${#FAILED[@]}"
+      fi
+      printf '  %s\n' "''${FAILED[@]}"
+      exit 1
     fi
   '';
 }
