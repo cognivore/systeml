@@ -220,6 +220,12 @@ provided home-manager module:
    `start`/`stop`/`restart`/`reload` per unit based on
    `Unit.X-SwitchMethod`.
 
+If one of those actions fails, the switch still runs its remaining
+steps and then ends with an error that names the command. The unit
+files on disk are then newer than what runs, and a later switch acts on
+a unit only when its file changes again: run the named command by hand
+once its cause is repaired.
+
 macOS charges what a service does to SystemL, so grant permissions such
 as Full Disk Access to `~/.local/state/systeml/bin/systeml`. Set
 `systeml.signingIdentity` to a certificate from `security find-identity

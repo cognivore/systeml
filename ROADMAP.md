@@ -173,7 +173,9 @@ namespaces, or DynamicUser on macOS. These will keep warning forever.
   `~/Library/LaunchAgents/com.memorici.systeml.plist` and runs
   `nix/sd-switch-shim.nix`.
 - The shim reads old/new unit dirs, parses `Unit.X-SwitchMethod` per
-  unit, and dispatches `systemlctl` start/stop/restart/reload calls.
+  unit, and dispatches `systemlctl` start/stop/restart/reload calls. An
+  action that fails does not stop the others; the shim returns them, and
+  the switch ends with an error naming them after its remaining steps.
 - `nix/package.nix` builds `systeml` and `systemlctl` via
   `rustPlatform.buildRustPackage`.
 - Inert on Linux — every config block is `mkIf isDarwin`.
@@ -181,9 +183,15 @@ namespaces, or DynamicUser on macOS. These will keep warning forever.
 **Phase-5 gaps:**
 
 - `nix flake check` evaluates the module in a real home-manager
-  configuration, but does not run the activation hook.
-- The shim only warns when `systemlctl` fails, so a switch succeeds even
-  if the daemon could not be reached.
+  configuration and, on Darwin, runs the generated step that switches
+  the units inside an activation shaped like Home Manager's. It does not
+  run the rest of the hook (the LaunchAgent, the binary's installation)
+  or a real switch.
+- A unit action that failed is not tried again by a later switch, since
+  the unit file no longer changes. The switch names the command to run
+  by hand.
+- The shim trusts `systemlctl`'s exit status. It does not look whether a
+  unit it restarted runs what its new file says.
 
 ## Cross-cutting backlog
 
